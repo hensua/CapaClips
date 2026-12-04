@@ -1,0 +1,362 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated creator profile storing editing preferences, custom hashtags, and linked social channel metadata without secret tokens.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document owner."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Creator display name."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200,
+          "description": "Creator email address isolated to owner reads."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Profile avatar URL."
+        },
+        "orientation": {
+          "type": "string",
+          "enum": ["vertical", "horizontal"],
+          "description": "Default output video aspect orientation."
+        },
+        "exportResolution": {
+          "type": "string",
+          "enum": ["1080p", "4k"],
+          "description": "Default MP4 export resolution."
+        },
+        "clipCount": {
+          "type": "integer",
+          "description": "Preferred number of clips generated per link (1, 3, or 5)."
+        },
+        "autoSubtitles": {
+          "type": "boolean",
+          "description": "Whether voice subtitles are enabled by default."
+        },
+        "selectionCriteria": {
+          "type": "string",
+          "enum": ["auto", "chat", "reactions", "action", "talk"],
+          "description": "Preferred highlight selection strategy."
+        },
+        "customHashtags": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Custom hashtags automatically appended to Short and Reel descriptions."
+        },
+        "linkedYouTube": {
+          "type": "object",
+          "description": "Saved YouTube channel display metadata (no OAuth tokens)."
+        },
+        "linkedTikTok": {
+          "type": "object",
+          "description": "Saved TikTok account display metadata (no OAuth tokens)."
+        },
+        "linkedFacebook": {
+          "type": "object",
+          "description": "Saved Facebook account and selected Page metadata (no OAuth tokens)."
+        },
+        "selectedWatermarkId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Currently selected creator watermark ID for cross-device continuity."
+        },
+        "generatorMode": {
+          "type": "string",
+          "enum": ["live-vod", "community-clips"],
+          "description": "Active generator source mode (live/VOD link vs Kick community clips)."
+        },
+        "lastSourceUrl": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Last analyzed channel or stream URL for resuming session across devices."
+        },
+        "communitySort": {
+          "type": "string",
+          "enum": ["date", "view"],
+          "description": "Preferred Kick community clips sort order."
+        },
+        "communityTime": {
+          "type": "string",
+          "enum": ["day", "week", "month", "all"],
+          "description": "Preferred Kick community clips time window."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "email",
+        "orientation",
+        "exportResolution",
+        "clipCount",
+        "autoSubtitles",
+        "selectionCriteria",
+        "customHashtags",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserClipSession": {
+      "title": "UserClipSession",
+      "description": "Persisted generated clip metadata, layout configuration, and multi-platform publication status owned by a user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Clip session identifier."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "mediaId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Media registry key."
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Clip title."
+        },
+        "aiDescription": {
+          "type": "string",
+          "maxLength": 800,
+          "description": "AI-generated description."
+        },
+        "selectionReason": {
+          "type": "string",
+          "maxLength": 400,
+          "description": "Reason why this highlight was selected."
+        },
+        "duration": {
+          "type": "number",
+          "description": "Clip duration in seconds."
+        },
+        "clientCreatedAt": {
+          "type": "number",
+          "description": "Client creation epoch milliseconds for display ordering."
+        },
+        "sourceUrl": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Original VOD/stream link."
+        },
+        "thumbnailUrl": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Thumbnail image URL."
+        },
+        "sourceWidth": {
+          "type": "integer",
+          "description": "Source video width in pixels."
+        },
+        "sourceHeight": {
+          "type": "integer",
+          "description": "Source video height in pixels."
+        },
+        "serverClipId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Temporary server source clip cache ID."
+        },
+        "renderedClipId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Temporary server rendered MP4 cache ID."
+        },
+        "renderedOrientation": {
+          "type": "string",
+          "enum": ["vertical", "horizontal"],
+          "description": "Orientation of the last rendered MP4."
+        },
+        "renderedResolution": {
+          "type": "string",
+          "enum": ["1080p", "4k"],
+          "description": "Resolution of the last rendered MP4."
+        },
+        "layout": {
+          "type": "object",
+          "description": "Detected or manually customized camera/game layout metadata (cam-corner, full-cam, game-only, dual-cam, or multi-cam with cameraBox, secondaryCameraBox, thirdCameraBox, fourthCameraBox, gameBox, and cameraSplitPercent)."
+        },
+        "sourceCandidate": {
+          "type": "object",
+          "description": "Source highlight candidate metadata (including creatorName, createdAtIso, categoryName, clipWebUrl) for regenerating expired clips."
+        },
+        "uploads": {
+          "type": "object",
+          "description": "Publication records keyed by platform (youtube, tiktok, facebook)."
+        },
+        "subtitleCues": {
+          "type": "array",
+          "description": "Persisted voice subtitle cues (up to 200 items) so subtitles survive across devices."
+        },
+        "watermarkId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional creator watermark ID applied to this clip."
+        },
+        "watermarkCreatorName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Display name of the creator watermark applied to this clip."
+        },
+        "pageWatermarkId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional clips-page watermark ID applied alongside the creator watermark."
+        },
+        "pageWatermarkName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Display name of the clips-page watermark applied to this clip."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "mediaId",
+        "title",
+        "duration",
+        "clientCreatedAt",
+        "layout",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CreatorWatermark": {
+      "title": "CreatorWatermark",
+      "description": "Creator-specific or clips-page watermark PNG/image asset and default scale/Y placement owned by a user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Watermark identifier."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "creatorName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Creator or clips-page label for identifying this watermark."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["creator", "page"],
+          "description": "Whether this watermark belongs to a creator or the user's clips page."
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "Whether a clips-page watermark is automatically included on generated clips."
+        },
+        "imageDataUrl": {
+          "type": "string",
+          "maxLength": 650000,
+          "description": "Normalized data URL (PNG/WEBP/JPEG) of the watermark image."
+        },
+        "naturalWidth": {
+          "type": "integer",
+          "description": "Normalized image width in pixels."
+        },
+        "naturalHeight": {
+          "type": "integer",
+          "description": "Normalized image height in pixels."
+        },
+        "scalePercent": {
+          "type": "number",
+          "description": "Watermark width percentage relative to 1080p frame (default 70)."
+        },
+        "posY": {
+          "type": "number",
+          "description": "Vertical center coordinate on 1080x1920 base canvas (default 1411.0)."
+        },
+        "clientCreatedAt": {
+          "type": "number",
+          "description": "Client creation epoch milliseconds."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "creatorName",
+        "imageDataUrl",
+        "scalePercent",
+        "posY",
+        "clientCreatedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Private creator profile document containing preferences, custom hashtags, and linked channel metadata."
+    },
+    "/users/{userId}/clips/{clipId}": {
+      "schema": {
+        "$ref": "#/entities/UserClipSession"
+      },
+      "description": "Private subcollection storing the creator's saved clip sessions and social upload statuses."
+    },
+    "/users/{userId}/watermarks/{watermarkId}": {
+      "schema": {
+        "$ref": "#/entities/CreatorWatermark"
+      },
+      "description": "Private subcollection storing per-creator watermark images and placement settings."
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "CapaClip",
+  "description": "Editor de clips de video por capas en vertical u horizontal para móvil y PC, con ajuste Cámara + Juego, subtítulos por voz y exportación 1080p/4K.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

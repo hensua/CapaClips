@@ -1,0 +1,499 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Safety Net: Default deny all reads and writes
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidOptString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isValidOptNumber(data, key) {
+      return !(key in data) || (data[key] is number);
+    }
+
+    function isValidYouTubeChannelMap(m) {
+      return m is map
+        && m.keys().hasAll(['id', 'title'])
+        && m.keys().hasOnly(['id', 'title', 'customUrl', 'thumbnailUrl'])
+        && m.id is string && m.id.size() >= 1 && m.id.size() <= 128
+        && m.title is string && m.title.size() >= 1 && m.title.size() <= 160
+        && isValidOptString(m, 'customUrl', 120)
+        && isValidOptString(m, 'thumbnailUrl', 1000);
+    }
+
+    function isValidTikTokAccountMap(m) {
+      return m is map
+        && m.keys().hasAll(['openId', 'displayName'])
+        && m.keys().hasOnly(['openId', 'displayName', 'avatarUrl'])
+        && m.openId is string && m.openId.size() >= 1 && m.openId.size() <= 128
+        && m.displayName is string && m.displayName.size() >= 1 && m.displayName.size() <= 160
+        && isValidOptString(m, 'avatarUrl', 1000);
+    }
+
+    function isValidFacebookAccountMap(m) {
+      return m is map
+        && m.keys().hasAll(['id', 'name'])
+        && m.keys().hasOnly(['id', 'name', 'pictureUrl', 'selectedPageId', 'selectedPageName'])
+        && m.id is string && m.id.size() >= 1 && m.id.size() <= 128
+        && m.name is string && m.name.size() >= 1 && m.name.size() <= 160
+        && isValidOptString(m, 'pictureUrl', 1000)
+        && isValidOptString(m, 'selectedPageId', 128)
+        && isValidOptString(m, 'selectedPageName', 160);
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'email',
+          'orientation',
+          'exportResolution',
+          'clipCount',
+          'autoSubtitles',
+          'selectionCriteria',
+          'customHashtags',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'email',
+          'photoURL',
+          'orientation',
+          'exportResolution',
+          'clipCount',
+          'autoSubtitles',
+          'selectionCriteria',
+          'customHashtags',
+          'linkedYouTube',
+          'linkedTikTok',
+          'linkedFacebook',
+          'selectedWatermarkId',
+          'generatorMode',
+          'lastSourceUrl',
+          'communitySort',
+          'communityTime',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && isValidOptString(data, 'photoURL', 1000)
+        && data.orientation in ['vertical', 'horizontal']
+        && data.exportResolution in ['1080p', '4k']
+        && data.clipCount is int && data.clipCount in [1, 3, 5]
+        && data.autoSubtitles is bool
+        && data.selectionCriteria in ['auto', 'chat', 'reactions', 'action', 'talk']
+        && data.customHashtags is string && data.customHashtags.size() <= 300
+        && (!('linkedYouTube' in data) || isValidYouTubeChannelMap(data.linkedYouTube))
+        && (!('linkedTikTok' in data) || isValidTikTokAccountMap(data.linkedTikTok))
+        && (!('linkedFacebook' in data) || isValidFacebookAccountMap(data.linkedFacebook))
+        && isValidOptString(data, 'selectedWatermarkId', 128)
+        && (!('generatorMode' in data) || data.generatorMode in ['live-vod', 'community-clips'])
+        && isValidOptString(data, 'lastSourceUrl', 1000)
+        && (!('communitySort' in data) || data.communitySort in ['date', 'view'])
+        && (!('communityTime' in data) || data.communityTime in ['day', 'week', 'month', 'all'])
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBoxMap(b) {
+      return b is map
+        && b.keys().hasAll(['left', 'top', 'width', 'height'])
+        && b.keys().hasOnly(['left', 'top', 'width', 'height'])
+        && b.left is number && b.left >= 0 && b.left <= 100
+        && b.top is number && b.top >= 0 && b.top <= 100
+        && b.width is number && b.width >= 1 && b.width <= 100
+        && b.height is number && b.height >= 1 && b.height <= 100;
+    }
+
+    function isValidLayoutMap(l) {
+      return l is map
+        && l.keys().hasAll(['layoutType', 'gameFocus', 'engine', 'reason'])
+        && l.keys().hasOnly([
+          'layoutType',
+          'quadrant',
+          'cameraBox',
+          'secondaryCameraBox',
+          'thirdCameraBox',
+          'fourthCameraBox',
+          'gameBox',
+          'cameraSplitPercent',
+          'gameFocus',
+          'engine',
+          'reason'
+        ])
+        && l.layoutType in ['cam-corner', 'full-cam', 'game-only', 'dual-cam', 'multi-cam']
+        && isValidOptString(l, 'quadrant', 32)
+        && l.engine in ['gemini-vision', 'local-cv', 'manual']
+        && l.reason is string && l.reason.size() <= 240
+        && l.gameFocus is map
+        && l.gameFocus.keys().hasAll(['x', 'y'])
+        && l.gameFocus.keys().hasOnly(['x', 'y'])
+        && l.gameFocus.x is number && l.gameFocus.y is number
+        && (!('cameraSplitPercent' in l) || (l.cameraSplitPercent is number && l.cameraSplitPercent >= 15 && l.cameraSplitPercent <= 80))
+        && (!('cameraBox' in l) || isValidBoxMap(l.cameraBox))
+        && (!('secondaryCameraBox' in l) || isValidBoxMap(l.secondaryCameraBox))
+        && (!('thirdCameraBox' in l) || isValidBoxMap(l.thirdCameraBox))
+        && (!('fourthCameraBox' in l) || isValidBoxMap(l.fourthCameraBox))
+        && (!('gameBox' in l) || isValidBoxMap(l.gameBox));
+    }
+
+    function isValidCandidateMap(c) {
+      return c is map
+        && c.keys().hasAll(['id', 'title', 'duration', 'streamUrl', 'sourceKind'])
+        && c.keys().hasOnly([
+          'id',
+          'title',
+          'duration',
+          'startTime',
+          'endTime',
+          'views',
+          'score',
+          'reason',
+          'thumbnailUrl',
+          'streamUrl',
+          'sourceKind',
+          'creatorName',
+          'createdAtIso',
+          'categoryName',
+          'clipWebUrl'
+        ])
+        && c.id is string && c.id.size() >= 1 && c.id.size() <= 160
+        && c.title is string && c.title.size() <= 200
+        && c.duration is number && c.duration >= 0.5 && c.duration <= 3600
+        && isValidOptNumber(c, 'startTime')
+        && isValidOptNumber(c, 'endTime')
+        && isValidOptNumber(c, 'views')
+        && isValidOptNumber(c, 'score')
+        && isValidOptString(c, 'reason', 400)
+        && isValidOptString(c, 'thumbnailUrl', 1000)
+        && c.streamUrl is string && c.streamUrl.size() <= 3000
+        && c.sourceKind in ['kick-clip', 'kick-vod', 'youtube', 'twitch-clip', 'direct']
+        && isValidOptString(c, 'creatorName', 120)
+        && isValidOptString(c, 'createdAtIso', 64)
+        && isValidOptString(c, 'categoryName', 160)
+        && isValidOptString(c, 'clipWebUrl', 1000);
+    }
+
+    function isValidUploadRecordMap(r, expectedPlatform) {
+      return r is map
+        && r.keys().hasAll(['platform', 'uploadedAt'])
+        && r.keys().hasOnly(['platform', 'uploadedAt', 'postId', 'postUrl', 'statusLabel', 'privacy'])
+        && r.platform == expectedPlatform
+        && r.uploadedAt is number
+        && isValidOptString(r, 'postId', 160)
+        && isValidOptString(r, 'postUrl', 1000)
+        && isValidOptString(r, 'statusLabel', 160)
+        && isValidOptString(r, 'privacy', 64);
+    }
+
+    function isValidUploadsMap(u) {
+      return u is map
+        && u.keys().hasOnly(['youtube', 'tiktok', 'facebook'])
+        && (!('youtube' in u) || isValidUploadRecordMap(u.youtube, 'youtube'))
+        && (!('tiktok' in u) || isValidUploadRecordMap(u.tiktok, 'tiktok'))
+        && (!('facebook' in u) || isValidUploadRecordMap(u.facebook, 'facebook'));
+    }
+
+    function isValidClipSession(data, userId, clipId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'mediaId',
+          'title',
+          'duration',
+          'clientCreatedAt',
+          'layout',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'mediaId',
+          'title',
+          'aiDescription',
+          'selectionReason',
+          'duration',
+          'clientCreatedAt',
+          'sourceUrl',
+          'thumbnailUrl',
+          'sourceWidth',
+          'sourceHeight',
+          'serverClipId',
+          'renderedClipId',
+          'renderedOrientation',
+          'renderedResolution',
+          'layout',
+          'sourceCandidate',
+          'uploads',
+          'subtitleCues',
+          'watermarkId',
+          'watermarkCreatorName',
+          'pageWatermarkId',
+          'pageWatermarkName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == clipId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.mediaId is string && data.mediaId.size() >= 1 && data.mediaId.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && isValidOptString(data, 'aiDescription', 800)
+        && isValidOptString(data, 'selectionReason', 400)
+        && data.duration is number && data.duration >= 0.5 && data.duration <= 3600
+        && data.clientCreatedAt is number
+        && isValidOptString(data, 'sourceUrl', 1000)
+        && isValidOptString(data, 'thumbnailUrl', 1000)
+        && (!('sourceWidth' in data) || (data.sourceWidth is number && data.sourceWidth >= 0 && data.sourceWidth <= 8192))
+        && (!('sourceHeight' in data) || (data.sourceHeight is number && data.sourceHeight >= 0 && data.sourceHeight <= 8192))
+        && isValidOptString(data, 'serverClipId', 128)
+        && isValidOptString(data, 'renderedClipId', 128)
+        && (!('renderedOrientation' in data) || data.renderedOrientation in ['vertical', 'horizontal'])
+        && (!('renderedResolution' in data) || data.renderedResolution in ['1080p', '4k'])
+        && isValidLayoutMap(data.layout)
+        && (!('sourceCandidate' in data) || isValidCandidateMap(data.sourceCandidate))
+        && (!('uploads' in data) || isValidUploadsMap(data.uploads))
+        && (!('subtitleCues' in data) || (data.subtitleCues is list && data.subtitleCues.size() <= 200 && (data.subtitleCues.size() == 0 || data.subtitleCues[0] is map)))
+        && isValidOptString(data, 'watermarkId', 128)
+        && isValidOptString(data, 'watermarkCreatorName', 120)
+        && isValidOptString(data, 'pageWatermarkId', 128)
+        && isValidOptString(data, 'pageWatermarkName', 120)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWatermark(data, userId, watermarkId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'creatorName',
+          'imageDataUrl',
+          'scalePercent',
+          'posY',
+          'clientCreatedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'creatorName',
+          'kind',
+          'isActive',
+          'imageDataUrl',
+          'naturalWidth',
+          'naturalHeight',
+          'scalePercent',
+          'posY',
+          'clientCreatedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == watermarkId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.creatorName is string && data.creatorName.size() >= 1 && data.creatorName.size() <= 120
+        && (!('kind' in data) || data.kind in ['creator', 'page'])
+        && (!('isActive' in data) || data.isActive is bool)
+        && data.imageDataUrl is string
+        && data.imageDataUrl.size() >= 20
+        && data.imageDataUrl.size() <= 650000
+        && data.imageDataUrl.matches('^data:image/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$')
+        && (!('naturalWidth' in data) || (data.naturalWidth is number && data.naturalWidth >= 1 && data.naturalWidth <= 4096))
+        && (!('naturalHeight' in data) || (data.naturalHeight is number && data.naturalHeight >= 1 && data.naturalHeight <= 4096))
+        && data.scalePercent is number && data.scalePercent >= 5 && data.scalePercent <= 200
+        && data.posY is number && data.posY >= 0 && data.posY <= 1920
+        && data.clientCreatedAt is number
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName',
+            'email',
+            'photoURL',
+            'orientation',
+            'exportResolution',
+            'clipCount',
+            'autoSubtitles',
+            'selectionCriteria',
+            'customHashtags',
+            'selectedWatermarkId',
+            'generatorMode',
+            'lastSourceUrl',
+            'communitySort',
+            'communityTime',
+            'updatedAt'
+          ]) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'linkedYouTube',
+            'linkedTikTok',
+            'linkedFacebook',
+            'updatedAt'
+          ]) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName',
+            'email',
+            'photoURL',
+            'orientation',
+            'exportResolution',
+            'clipCount',
+            'autoSubtitles',
+            'selectionCriteria',
+            'customHashtags',
+            'linkedYouTube',
+            'linkedTikTok',
+            'linkedFacebook',
+            'selectedWatermarkId',
+            'generatorMode',
+            'lastSourceUrl',
+            'communitySort',
+            'communityTime',
+            'updatedAt'
+          ])
+        );
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      match /clips/{clipId} {
+        allow get: if isValidId(userId)
+          && isValidId(clipId)
+          && isOwner(userId)
+          && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(clipId)
+          && isOwner(userId)
+          && isValidClipSession(incoming(), userId, clipId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isValidId(userId)
+          && isValidId(clipId)
+          && isOwner(userId)
+          && isValidClipSession(incoming(), userId, clipId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title',
+              'aiDescription',
+              'selectionReason',
+              'duration',
+              'sourceUrl',
+              'thumbnailUrl',
+              'sourceWidth',
+              'sourceHeight',
+              'layout',
+              'sourceCandidate',
+              'serverClipId',
+              'renderedClipId',
+              'renderedOrientation',
+              'renderedResolution',
+              'uploads',
+              'subtitleCues',
+              'watermarkId',
+              'watermarkCreatorName',
+              'pageWatermarkId',
+              'pageWatermarkName',
+              'updatedAt'
+            ]) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'uploads',
+              'title',
+              'aiDescription',
+              'updatedAt'
+            ])
+          );
+        allow delete: if isValidId(userId) && isValidId(clipId) && isOwner(userId);
+      }
+
+      match /watermarks/{watermarkId} {
+        allow get: if isValidId(userId)
+          && isValidId(watermarkId)
+          && isOwner(userId)
+          && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(watermarkId)
+          && isOwner(userId)
+          && isValidWatermark(incoming(), userId, watermarkId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isValidId(userId)
+          && isValidId(watermarkId)
+          && isOwner(userId)
+          && isValidWatermark(incoming(), userId, watermarkId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'creatorName',
+            'kind',
+            'isActive',
+            'imageDataUrl',
+            'naturalWidth',
+            'naturalHeight',
+            'scalePercent',
+            'posY',
+            'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(watermarkId) && isOwner(userId);
+      }
+    }
+  }
+}
