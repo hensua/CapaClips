@@ -5,6 +5,7 @@ import {
   ExportResolution,
 } from '../types/editor';
 import { LoadedMediaMap, renderFrameAtTime } from './canvasRenderer';
+import { apiUrl, formatApiErrorMessage, safeParseJson } from './api';
 
 export function getExportDimensions(
   orientation: AspectOrientation,
@@ -43,7 +44,7 @@ async function ensureServerWatermarkAsset(
     syncedWatermarkSignatures.delete(sig);
   }
   if (!syncedWatermarkSignatures.has(sig)) {
-    const resp = await fetch('/api/watermarks/save', {
+    const resp = await fetch(apiUrl('/api/watermarks/save'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: cleanId, imageDataUrl }),
@@ -63,15 +64,15 @@ async function verifyServerWatermarksExist(
 ): Promise<void> {
   if (watermarkAssets.length === 0) return;
   try {
-    const checkResp = await fetch('/api/watermarks/check', {
+    const checkResp = await fetch(apiUrl('/api/watermarks/check'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids: watermarkAssets.map((w) => w.id) }),
       signal,
     });
     if (checkResp.ok) {
-      const data = (await checkResp.json()) as { missing?: string[] };
-      const missingSet = new Set(data.missing || []);
+      const parsed = await safeParseJson<{ missing?: string[] }>(checkResp);
+      const missingSet = new Set(parsed.data?.missing || []);
       for (const asset of watermarkAssets) {
         if (missingSet.has(asset.id)) {
           await ensureServerWatermarkAsset(asset.id, asset.imageDataUrl, true, signal);
@@ -165,7 +166,7 @@ export async function restoreClipToServer(
     const uploadId = `rst-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     for (let offset = 0; offset < blob.size; offset += CHUNK_SIZE) {
       const slice = blob.slice(offset, offset + CHUNK_SIZE);
-      const chunkRes = await fetch('/api/convert-media-chunk', {
+      const chunkRes = await fetch(apiUrl('/api/convert-media-chunk'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/octet-stream',
@@ -177,7 +178,7 @@ export async function restoreClipToServer(
       });
       if (!chunkRes.ok) return false;
     }
-    const res = await fetch(`/api/media/restore?clipId=${encodeURIComponent(cleanId)}`, {
+    const res = await fetch(apiUrl(`/api/media/restore?clipId=${encodeURIComponent(cleanId)}`), {
       method: 'POST',
       headers: { 'X-Upload-Id': uploadId },
       signal,
@@ -185,7 +186,7 @@ export async function restoreClipToServer(
     return res.ok;
   }
 
-  const res = await fetch(`/api/media/restore?clipId=${encodeURIComponent(cleanId)}`, {
+  const res = await fetch(apiUrl(`/api/media/restore?clipId=${encodeURIComponent(cleanId)}`), {
     method: 'POST',
     headers: { 'Content-Type': 'application/octet-stream' },
     body: blob,
@@ -255,16 +256,16 @@ export async function renderClipToMp4(params: {
   // Helper that registers a fresh server-side specId (avoids HTTP 431 header size limits when subtitles are present)
   const buildSpecHeader = async (): Promise<Record<string, string>> => {
     try {
-      const specRes = await fetch('/api/render-spec', {
+      const specRes = await fetch(apiUrl('/api/render-spec'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ spec: specPayload }),
         signal,
       });
       if (specRes.ok) {
-        const specData = (await specRes.json()) as { ok?: boolean; specId?: string };
-        if (specData.ok && specData.specId) {
-          return { 'X-Render-Spec-Id': specData.specId };
+        const parsedSpec = await safeParseJson<{ ok?: boolean; specId?: string }>(specRes);
+        if (parsedSpec.data?.ok && parsedSpec.data.specId) {
+          return { 'X-Render-Spec-Id': parsedSpec.data.specId };
         }
       }
     } catch {
@@ -277,18 +278,29 @@ export async function renderClipToMp4(params: {
 
   // Fast path: reuse clip already cached on server by /api/extract-clip (0 MB upload)
   if (serverClipId) {
-    const specHeaders = await buildSpecHeader();
-    const cacheResp = await fetch('/api/render-clip', {
-      method: 'POST',
-      headers: {
-        ...specHeaders,
-        'X-Server-Clip-Id': serverClipId,
-        'X-Return-Meta': '1',
-      },
-      signal,
-    });
-    if (cacheResp.status !== 404) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const specHeaders = await buildSpecHeader();
+      const cacheResp = await fetch(apiUrl('/api/render-clip'), {
+        method: 'POST',
+        headers: {
+          ...specHeaders,
+          'X-Server-Clip-Id': serverClipId,
+          'X-Return-Meta': '1',
+        },
+        signal,
+      });
+      if (cacheResp.status === 404) {
+        resp = null;
+        break;
+      }
       resp = cacheResp;
+      // Retry once if server experienced a transient hiccup / expired spec (400/502/503)
+      if (!cacheResp.ok && attempt === 0 && (cacheResp.status === 400 || cacheResp.status === 502 || cacheResp.status === 503)) {
+        await verifyServerWatermarksExist(wmAssetsToVerify, signal);
+        await new Promise((r) => setTimeout(r, 400));
+        continue;
+      }
+      break;
     }
   }
 
@@ -305,7 +317,7 @@ export async function renderClipToMp4(params: {
       const safeEncodedName = encodeURIComponent(`${title.slice(0, 32) || 'clip'}.mp4`);
       for (let offset = 0; offset < sourceBlob.size; offset += CHUNK_SIZE) {
         const slice = sourceBlob.slice(offset, offset + CHUNK_SIZE);
-        const chunkRes = await fetch('/api/convert-media-chunk', {
+        const chunkRes = await fetch(apiUrl('/api/convert-media-chunk'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/octet-stream',
@@ -319,7 +331,7 @@ export async function renderClipToMp4(params: {
           throw new Error('Error al enviar fragmentos del clip para renderizado.');
         }
       }
-      resp = await fetch('/api/render-clip', {
+      resp = await fetch(apiUrl('/api/render-clip'), {
         method: 'POST',
         headers: {
           ...specHeaders,
@@ -329,7 +341,7 @@ export async function renderClipToMp4(params: {
         signal,
       });
     } else {
-      resp = await fetch('/api/render-clip', {
+      resp = await fetch(apiUrl('/api/render-clip'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/octet-stream',
@@ -342,24 +354,22 @@ export async function renderClipToMp4(params: {
     }
   }
 
-  if (!resp.ok) {
-    let errMsg = 'No se pudo renderizar el clip en MP4.';
-    try {
-      const j = (await resp.json()) as { error?: string; detail?: string };
-      if (j.error) errMsg = j.detail ? `${j.error} (${j.detail.slice(0, 80)})` : j.error;
-    } catch {
-      // ignore
-    }
-    throw new Error(errMsg);
-  }
-
-  const meta = (await resp.json()) as {
+  const parsedResp = await safeParseJson<{
     ok?: boolean;
     renderedClipId?: string;
     sizeBytes?: number;
     mediaUrl?: string;
     error?: string;
-  };
+    detail?: string;
+  }>(resp);
+
+  if (!resp.ok || !parsedResp.data) {
+    const detail = parsedResp.data?.detail ? ` (${String(parsedResp.data.detail).slice(0, 90)})` : '';
+    const baseMsg = formatApiErrorMessage(resp, parsedResp, 'No se pudo renderizar el clip en MP4');
+    throw new Error(`${baseMsg}${detail}`);
+  }
+
+  const meta = parsedResp.data;
   if (!meta.ok || !meta.mediaUrl || !meta.renderedClipId) {
     throw new Error(meta.error || 'El MP4 generado resultó vacío.');
   }
@@ -367,7 +377,7 @@ export async function renderClipToMp4(params: {
   const safeName =
     title.replace(/[^\p{L}\p{N}\s_-]+/gu, '').trim().slice(0, 40) || 'clip-capaclip';
   return {
-    mediaUrl: meta.mediaUrl,
+    mediaUrl: apiUrl(meta.mediaUrl),
     renderedClipId: meta.renderedClipId,
     sizeBytes: meta.sizeBytes || 0,
     fileName: `${safeName}-${orientation}-${resolution}.mp4`,

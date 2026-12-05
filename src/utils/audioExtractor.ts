@@ -1,4 +1,5 @@
 import { SubtitleCue } from '../types/editor';
+import { apiUrl, formatApiErrorMessage, safeParseJson } from './api';
 
 function encodeWavMono16k(samples: Float32Array, sampleRate: number): Blob {
   const buffer = new ArrayBuffer(44 + samples.length * 2);
@@ -102,7 +103,7 @@ export async function generateSubtitlesFromBlob(
   language = 'español'
 ): Promise<{ cues: SubtitleCue[]; rawText: string }> {
   const payload = await extractAudioPayload(blob);
-  const response = await fetch('/api/transcribe', {
+  const response = await fetch(apiUrl('/api/transcribe'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -113,9 +114,9 @@ export async function generateSubtitlesFromBlob(
     }),
   });
 
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(data.error || 'Error al generar subtítulos con la voz.');
+  const parsed = await safeParseJson<{ cues?: SubtitleCue[]; rawText?: string; error?: string }>(response);
+  if (!response.ok || !parsed.data) {
+    throw new Error(formatApiErrorMessage(response, parsed, 'Error al generar subtítulos con la voz'));
   }
-  return data as { cues: SubtitleCue[]; rawText: string };
+  return parsed.data as { cues: SubtitleCue[]; rawText: string };
 }

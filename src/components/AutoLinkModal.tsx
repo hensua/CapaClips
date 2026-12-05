@@ -16,6 +16,7 @@ import {
   ClipCandidate,
   ResolveLinkResult,
 } from '../types/editor';
+import { apiUrl, formatApiErrorMessage, safeParseJson } from '../utils/api';
 
 interface AutoLinkModalProps {
   open: boolean;
@@ -95,7 +96,7 @@ export const AutoLinkModal: React.FC<AutoLinkModalProps> = ({
     setCandidates([]);
 
     try {
-      const resp = await fetch('/api/resolve-link', {
+      const resp = await fetch(apiUrl('/api/resolve-link'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -103,13 +104,14 @@ export const AutoLinkModal: React.FC<AutoLinkModalProps> = ({
           youtubeCookies: youtubeCookies.trim() || undefined,
         }),
       });
-      const data = (await resp.json()) as ResolveLinkResult;
-      if (!resp.ok || !data.ok) {
-        if (data.needsYouTubeCookies) {
+      const parsed = await safeParseJson<ResolveLinkResult>(resp);
+      const data = parsed.data;
+      if (!resp.ok || !data || !data.ok) {
+        if (data?.needsYouTubeCookies) {
           setShowCookiesInput(true);
         }
-        setResolved(data);
-        setError(data.error || 'No se pudo analizar este enlace.');
+        if (data) setResolved(data);
+        setError(formatApiErrorMessage(resp, parsed, 'No se pudo analizar este enlace'));
         return;
       }
 
@@ -138,7 +140,7 @@ export const AutoLinkModal: React.FC<AutoLinkModalProps> = ({
     setIsScanning(true);
     setError(null);
     try {
-      const resp = await fetch('/api/scan-highlights', {
+      const resp = await fetch(apiUrl('/api/scan-highlights'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -151,13 +153,14 @@ export const AutoLinkModal: React.FC<AutoLinkModalProps> = ({
           sourceTitle: src.sourceTitle,
         }),
       });
-      const data = (await resp.json()) as {
+      const parsed = await safeParseJson<{
         ok?: boolean;
         candidates?: ClipCandidate[];
         error?: string;
-      };
-      if (!resp.ok || !data.ok || !data.candidates) {
-        throw new Error(data.error || 'No se pudieron escanear momentos del VOD.');
+      }>(resp);
+      const data = parsed.data;
+      if (!resp.ok || !data?.ok || !data.candidates) {
+        throw new Error(formatApiErrorMessage(resp, parsed, 'No se pudieron escanear momentos del VOD'));
       }
 
       setCandidates((prev) => {

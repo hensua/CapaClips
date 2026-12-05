@@ -7,6 +7,7 @@ import {
   EditorLayer,
   TempMediaItem,
 } from '../types/editor';
+import { apiUrl, safeParseJson } from './api';
 
 export function getDualCamPresetBoxes(mode: DualCamSplitMode = 'side-by-side'): {
   primary: { left: number; top: number; width: number; height: number };
@@ -449,18 +450,18 @@ export async function detectOptimalClipLayout(
 
     if (useServerVision && framesBase64.length > 0) {
       try {
-        const resp = await fetch('/api/detect-layout', {
+        const resp = await fetch(apiUrl('/api/detect-layout'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ framesBase64 }),
         });
         if (resp.ok) {
-          const data = (await resp.json()) as {
+          const parsed = await safeParseJson<{
             available?: boolean;
             layout?: DetectedLayoutResult;
-          };
-          if (data.available && data.layout) {
-            return data.layout;
+          }>(resp);
+          if (parsed.data?.available && parsed.data.layout) {
+            return parsed.data.layout;
           }
         }
       } catch {
@@ -510,34 +511,35 @@ export async function detectLayoutFromServerClip(
   useServerVision: boolean
 ): Promise<DetectedLayoutResult> {
   try {
-    const kfResp = await fetch(`/api/clip-keyframes/${encodeURIComponent(serverClipId)}`);
+    const kfResp = await fetch(apiUrl(`/api/clip-keyframes/${encodeURIComponent(serverClipId)}`));
     if (!kfResp.ok) {
       throw new Error('No se pudieron obtener fotogramas');
     }
-    const data = (await kfResp.json()) as {
+    const parsedKf = await safeParseJson<{
       ok?: boolean;
       width?: number;
       height?: number;
       framesBase64?: string[];
-    };
+    }>(kfResp);
+    const data = parsedKf.data || {};
     const framesBase64 = data.framesBase64 || [];
     const width = data.width || 1280;
     const height = data.height || 720;
 
     if (useServerVision && framesBase64.length > 0) {
       try {
-        const resp = await fetch('/api/detect-layout', {
+        const resp = await fetch(apiUrl('/api/detect-layout'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ framesBase64 }),
         });
         if (resp.ok) {
-          const d = (await resp.json()) as {
+          const d = await safeParseJson<{
             available?: boolean;
             layout?: DetectedLayoutResult;
-          };
-          if (d.available && d.layout) {
-            return d.layout;
+          }>(resp);
+          if (d.data?.available && d.data.layout) {
+            return d.data.layout;
           }
         }
       } catch {
@@ -959,7 +961,7 @@ export async function analyzeClipTitleAndReason(params: {
     params.selectionReason || 'Momento destacado detectado automáticamente';
 
   try {
-    const resp = await fetch('/api/analyze-clip-title', {
+    const resp = await fetch(apiUrl('/api/analyze-clip-title'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -973,16 +975,17 @@ export async function analyzeClipTitleAndReason(params: {
     if (!resp.ok) {
       return { title: safeTitle, reason: safeReason };
     }
-    const data = (await resp.json()) as {
+    const parsed = await safeParseJson<{
       ok?: boolean;
       title?: string;
       reason?: string;
       description?: string;
-    };
+    }>(resp);
+    const data = parsed.data;
     return {
-      title: data.title?.trim() || safeTitle,
-      reason: data.reason?.trim() || safeReason,
-      description: data.description?.trim() || undefined,
+      title: data?.title?.trim() || safeTitle,
+      reason: data?.reason?.trim() || safeReason,
+      description: data?.description?.trim() || undefined,
     };
   } catch {
     return { title: safeTitle, reason: safeReason };

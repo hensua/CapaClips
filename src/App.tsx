@@ -122,6 +122,13 @@ import {
   getYouTubeAccessToken,
   initYouTubeAuth,
 } from './utils/youtubeAuth';
+import { ENABLE_TIKTOK_AND_FACEBOOK } from './utils/featureFlags';
+import {
+  apiUrl,
+  formatApiErrorMessage,
+  isStaticOnlyHost,
+  safeParseJson,
+} from './utils/api';
 
 function formatDurationBadge(sec: number): string {
   const s = Math.max(0, Math.round(sec));
@@ -762,6 +769,8 @@ export default function App() {
   const [isAnalyzingLink, setIsAnalyzingLink] = useState(false);
   const [activeJobs, setActiveJobs] = useState<ActiveClipJob[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [backendUnavailable, setBackendUnavailable] = useState<boolean>(() => isStaticOnlyHost());
+  const [dismissedStaticBanner, setDismissedStaticBanner] = useState(false);
   const [selectedMomentIds, setSelectedMomentIds] = useState<Set<string>>(() => new Set());
   const [selectedSessionIds, setSelectedSessionIds] = useState<Set<string>>(() => new Set());
   const [batchApplyingSessions, setBatchApplyingSessions] = useState(false);
@@ -1050,9 +1059,13 @@ export default function App() {
       void task
         .run(updateStage)
         .catch((err) => {
-          setErrorMsg(
-            err instanceof Error ? err.message : `No se pudo procesar "${task.title}".`
-          );
+          const rawMsg =
+            err instanceof Error ? err.message : `No se pudo procesar "${task.title}".`;
+          const msg = rawMsg.includes(task.title) ? rawMsg : `${task.title}: ${rawMsg}`;
+          setErrorMsg((prev) => {
+            if (!prev) return msg;
+            return prev.includes(msg) ? prev : `${prev} · ${msg}`;
+          });
         })
         .finally(() => {
           activeWorkersRef.current = Math.max(0, activeWorkersRef.current - 1);
@@ -1091,21 +1104,22 @@ export default function App() {
     );
     if (candidates.length === 0) return;
     try {
-      const checkResp = await fetch('/api/watermarks/check', {
+      const checkResp = await fetch(apiUrl('/api/watermarks/check'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids: candidates.map((w) => w.id) }),
       });
-      const checkData = checkResp.ok
-        ? ((await checkResp.json()) as { ok?: boolean; missing?: string[] })
+      const parsedCheck = checkResp.ok
+        ? await safeParseJson<{ ok?: boolean; missing?: string[] }>(checkResp)
         : null;
+      const checkData = parsedCheck?.data || null;
       const missingSet = new Set(checkData?.missing || candidates.map((w) => w.id));
       for (const w of candidates) {
         if (!missingSet.has(w.id)) {
           cachedServerWatermarkIdsRef.current.add(w.id);
           continue;
         }
-        const saveResp = await fetch('/api/watermarks/save', {
+        const saveResp = await fetch(apiUrl('/api/watermarks/save'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ id: w.id, imageDataUrl: w.imageDataUrl }),
@@ -1219,11 +1233,12 @@ export default function App() {
     setLoadingStorageStats(true);
     try {
       const [resp] = await Promise.all([
-        fetch('/api/storage-stats', { cache: 'no-store' }),
+        fetch(apiUrl('/api/storage-stats'), { cache: 'no-store' }),
         refreshVaultStats(),
       ]);
       if (!resp.ok) return;
-      const data = (await resp.json()) as Partial<StorageStatsData> & { ok?: boolean };
+      const parsed = await safeParseJson<Partial<StorageStatsData> & { ok?: boolean }>(resp);
+      const data = parsed.data;
       if (!data?.ok) return;
       setStorageStats({
         diskTotalBytes: Number(data.diskTotalBytes) || 0,
@@ -1260,22 +1275,25 @@ export default function App() {
 
       let avail: Record<string, boolean> = {};
       let sizes: Record<string, number> = {};
+      let serverAvailabilityKnown = false;
       if (clipIdsToCheck.length > 0) {
         try {
-          const resp = await fetch('/api/media-availability', {
+          const resp = await fetch(apiUrl('/api/media-availability'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ clipIds: clipIdsToCheck }),
           });
           if (resp.ok) {
-            const data = (await resp.json()) as {
+            const parsed = await safeParseJson<{
               ok?: boolean;
               available?: Record<string, boolean>;
               sizes?: Record<string, number>;
-            } | null;
+            }>(resp);
+            const data = parsed.data;
             if (data?.ok && data.available) {
               avail = data.available;
               sizes = data.sizes || {};
+              serverAvailabilityKnown = true;
             }
           }
         } catch {
@@ -1297,22 +1315,37 @@ export default function App() {
 
       await Promise.all(
         targetSessions.map(async (s) => {
-          const renOk = s.renderedClipId ? Boolean(avail[s.renderedClipId]) : false;
-          const srcOk = s.serverClipId ? Boolean(avail[s.serverClipId]) : false;
+          const renOk = s.renderedClipId
+            ? serverAvailabilityKnown
+              ? Boolean(avail[s.renderedClipId])
+              : Boolean(s.renderedUrl)
+            : false;
+          const srcOk = s.serverClipId
+            ? serverAvailabilityKnown
+              ? Boolean(avail[s.serverClipId])
+              : Boolean(s.rawMediaUrl)
+            : false;
           const renSize = s.renderedClipId ? sizes[s.renderedClipId] : undefined;
           const srcSize = s.serverClipId ? sizes[s.serverClipId] : undefined;
 
-          let finalRenderedUrl = renOk
-            ? s.renderedUrl || `/api/media/${encodeURIComponent(s.renderedClipId!)}`
-            : s.renderedUrl?.startsWith('blob:')
-              ? s.renderedUrl
+          const expectedRenUrl = s.renderedClipId
+            ? apiUrl(`/api/media/${encodeURIComponent(s.renderedClipId)}`)
+            : undefined;
+          const expectedRawUrl = s.serverClipId
+            ? apiUrl(`/api/media/${encodeURIComponent(s.serverClipId)}`)
+            : undefined;
+
+          let finalRenderedUrl = s.renderedUrl?.startsWith('blob:')
+            ? s.renderedUrl
+            : renOk
+              ? s.renderedUrl || expectedRenUrl
               : undefined;
           let finalRenderedSize = renSize || s.renderedSizeBytes;
 
-          let finalRawUrl = srcOk
-            ? s.rawMediaUrl || `/api/media/${encodeURIComponent(s.serverClipId!)}`
-            : s.rawMediaUrl?.startsWith('blob:')
-              ? s.rawMediaUrl
+          let finalRawUrl = s.rawMediaUrl?.startsWith('blob:')
+            ? s.rawMediaUrl
+            : srcOk
+              ? s.rawMediaUrl || expectedRawUrl
               : undefined;
           let finalRawSize = srcSize || s.rawSizeBytes;
 
@@ -1330,7 +1363,7 @@ export default function App() {
               finalRenderedUrl = objUrl;
               finalRenderedSize = vaultRenBlob.size;
             }
-          } else if (renOk && s.renderedClipId) {
+          } else if (renOk && s.renderedClipId && expectedRenUrl) {
             // Backfill vault silently if clip is currently live on server but not vaulted yet
             const renKeys = buildRenderedVaultKeys({
               sessionId: s.id,
@@ -1341,7 +1374,7 @@ export default function App() {
                 void persistRenderedInVault(
                   s.id,
                   s.renderedClipId,
-                  `/api/media/${encodeURIComponent(s.renderedClipId!)}`,
+                  expectedRenUrl,
                   renSize
                 );
               }
@@ -1368,7 +1401,12 @@ export default function App() {
               finalRawUrl = rawObjUrl;
               finalRawSize = vaultRawBlob.size;
             }
-          } else if (srcOk && s.serverClipId && (!existingMedia?.blob || existingMedia.blob.size === 0)) {
+          } else if (
+            srcOk &&
+            s.serverClipId &&
+            expectedRawUrl &&
+            (!existingMedia?.blob || existingMedia.blob.size === 0)
+          ) {
             const rawKeys = buildRawVaultKeys({
               sessionId: s.id,
               serverClipId: s.serverClipId,
@@ -1380,7 +1418,7 @@ export default function App() {
                   s.id,
                   s.serverClipId,
                   s.mediaId,
-                  `/api/media/${encodeURIComponent(s.serverClipId!)}`,
+                  expectedRawUrl,
                   srcSize
                 );
               } else if (existingMedia) {
@@ -1406,10 +1444,21 @@ export default function App() {
 
       if (!isMounted()) return;
 
-      setSessions((prev) =>
-        prev.map((s) => {
+      // Avoid replacing objects/arrays when playback URLs & availability are unchanged (prevents video reload flicker)
+      setSessions((prev) => {
+        let anyChanged = false;
+        const next = prev.map((s) => {
           const patch = patchById.get(s.id);
           if (!patch) return s;
+          const sameAvail = s.mediaAvailable === patch.mediaAvailable;
+          const sameRenUrl = s.renderedUrl === patch.renderedUrl;
+          const sameRawUrl = s.rawMediaUrl === patch.rawMediaUrl;
+          const sameRenSize = s.renderedSizeBytes === patch.renderedSizeBytes;
+          const sameRawSize = s.rawSizeBytes === patch.rawSizeBytes;
+          if (sameAvail && sameRenUrl && sameRawUrl && sameRenSize && sameRawSize) {
+            return s;
+          }
+          anyChanged = true;
           return {
             ...s,
             mediaAvailable: patch.mediaAvailable,
@@ -1417,19 +1466,24 @@ export default function App() {
             rawSizeBytes: patch.rawSizeBytes,
             renderedUrl: patch.renderedUrl,
             rawMediaUrl: patch.rawMediaUrl,
-            layersVertical: (s.layersVertical || []).map((l) =>
-              l.kind === 'video' || l.kind === 'camera'
-                ? { ...l, mediaUrl: patch.rawMediaUrl }
-                : l
-            ),
-            layersHorizontal: (s.layersHorizontal || []).map((l) =>
-              l.kind === 'video' || l.kind === 'camera'
-                ? { ...l, mediaUrl: patch.rawMediaUrl }
-                : l
-            ),
+            layersVertical: sameRawUrl
+              ? s.layersVertical
+              : (s.layersVertical || []).map((l) =>
+                  l.kind === 'video' || l.kind === 'camera'
+                    ? { ...l, mediaUrl: patch.rawMediaUrl }
+                    : l
+                ),
+            layersHorizontal: sameRawUrl
+              ? s.layersHorizontal
+              : (s.layersHorizontal || []).map((l) =>
+                  l.kind === 'video' || l.kind === 'camera'
+                    ? { ...l, mediaUrl: patch.rawMediaUrl }
+                    : l
+                ),
           };
-        })
-      );
+        });
+        return anyChanged ? next : prev;
+      });
 
       if (stillMissingWithSource.length > 0 && recoverSessionQueueRef.current) {
         recoverSessionQueueRef.current(stillMissingWithSource);
@@ -1441,13 +1495,18 @@ export default function App() {
 
   const storedClipDocToSession = useCallback(
     (doc: StoredClipDoc, existing?: GeneratedClipSession): GeneratedClipSession => {
-      const isConfirmedAvailable = existing?.mediaAvailable === true;
+      const keepExistingRaw =
+        existing?.rawMediaUrl?.startsWith('blob:') ||
+        (Boolean(existing?.rawMediaUrl) &&
+          existing?.serverClipId === doc.serverClipId &&
+          existing?.mediaAvailable !== false);
       const verifiedRawUrl = existing?.rawMediaUrl?.startsWith('blob:')
         ? existing.rawMediaUrl
-        : isConfirmedAvailable
-          ? existing?.rawMediaUrl ||
-            (doc.serverClipId ? `/api/media/${encodeURIComponent(doc.serverClipId)}` : undefined)
-          : undefined;
+        : keepExistingRaw
+          ? existing?.rawMediaUrl
+          : existing?.mediaAvailable === true && doc.serverClipId
+            ? apiUrl(`/api/media/${encodeURIComponent(doc.serverClipId)}`)
+            : undefined;
 
       let mediaItem = mediaRegistryRef.current.get(doc.mediaId);
       if (!mediaItem) {
@@ -1556,16 +1615,27 @@ export default function App() {
         }
       }
 
+      const keepExistingRendered =
+        existing?.renderedUrl?.startsWith('blob:') ||
+        (Boolean(existing?.renderedUrl) &&
+          existing?.renderedClipId === doc.renderedClipId &&
+          existing?.mediaAvailable !== false);
       const renderedUrl = existing?.renderedUrl?.startsWith('blob:')
         ? existing.renderedUrl
-        : isConfirmedAvailable && existing?.renderedClipId === doc.renderedClipId
-          ? existing?.renderedUrl ||
-            (doc.renderedClipId
-              ? `/api/media/${encodeURIComponent(doc.renderedClipId)}`
-              : undefined)
-          : undefined;
+        : keepExistingRendered
+          ? existing?.renderedUrl
+          : existing?.mediaAvailable === true &&
+              existing?.renderedClipId === doc.renderedClipId &&
+              doc.renderedClipId
+            ? apiUrl(`/api/media/${encodeURIComponent(doc.renderedClipId)}`)
+            : undefined;
 
-      const mediaAvailable = existing?.mediaAvailable;
+      const mediaAvailable =
+        existing?.mediaAvailable !== undefined
+          ? existing.mediaAvailable
+          : renderedUrl?.startsWith('blob:') || verifiedRawUrl?.startsWith('blob:')
+            ? true
+            : undefined;
 
       return {
         id: doc.id,
@@ -2165,7 +2235,12 @@ export default function App() {
               );
               setSessions(combined);
               setProfileSyncStatus('synced');
-              void checkMediaAvailabilityBatch(combined, () => mounted);
+              const needCheck = combined.filter(
+                (s) => s.mediaAvailable !== true || (!s.renderedUrl && !s.rawMediaUrl)
+              );
+              if (needCheck.length > 0) {
+                void checkMediaAvailabilityBatch(needCheck, () => mounted);
+              }
             },
             () => {
               if (mounted) setProfileSyncStatus('synced');
@@ -2192,21 +2267,27 @@ export default function App() {
 
   const refreshSocialCapabilities = useCallback(
     async (notifyPlatform?: 'tiktok' | 'facebook') => {
-      if (notifyPlatform) {
+      if (notifyPlatform && ENABLE_TIKTOK_AND_FACEBOOK) {
         setCheckingSocialCaps(true);
         setSocialCapsFeedback(null);
       }
       try {
-        const r = await fetch('/api/capabilities', { cache: 'no-store' });
-        if (!r.ok) return;
-        const data = (await r.json()) as {
+        const r = await fetch(apiUrl('/api/capabilities'), { cache: 'no-store' });
+        const parsed = await safeParseJson<{
           geminiConfigured?: boolean;
           tiktokConfigured?: boolean;
           facebookConfigured?: boolean;
           tiktokRedirectUri?: string;
           facebookRedirectUri?: string;
-        } | null;
-        if (!data) return;
+        }>(r);
+        if (!r.ok || parsed.isHtml || !parsed.data) {
+          if (parsed.isHtml || isStaticOnlyHost()) {
+            setBackendUnavailable(true);
+          }
+          return;
+        }
+        setBackendUnavailable(false);
+        const data = parsed.data;
         setGeminiConfigured(Boolean(data.geminiConfigured));
         setSocialCaps({
           tiktokConfigured: Boolean(data.tiktokConfigured),
@@ -2214,13 +2295,13 @@ export default function App() {
           tiktokRedirectUri: data.tiktokRedirectUri || '',
           facebookRedirectUri: data.facebookRedirectUri || '',
         });
-        if (notifyPlatform === 'tiktok') {
+        if (ENABLE_TIKTOK_AND_FACEBOOK && notifyPlatform === 'tiktok') {
           setSocialCapsFeedback(
             data.tiktokConfigured
               ? 'Claves de TikTok detectadas correctamente. Ya puedes pulsar "Conectar TikTok".'
               : 'El servidor aún no detecta TIKTOK_CLIENT_KEY y TIKTOK_CLIENT_SECRET. Guárdalas en Settings > Secrets y recarga la vista previa.'
           );
-        } else if (notifyPlatform === 'facebook') {
+        } else if (ENABLE_TIKTOK_AND_FACEBOOK && notifyPlatform === 'facebook') {
           setSocialCapsFeedback(
             data.facebookConfigured
               ? 'Claves de Facebook detectadas correctamente. Ya puedes pulsar "Conectar Facebook".'
@@ -2228,11 +2309,14 @@ export default function App() {
           );
         }
       } catch {
-        if (notifyPlatform) {
+        if (isStaticOnlyHost()) {
+          setBackendUnavailable(true);
+        }
+        if (notifyPlatform && ENABLE_TIKTOK_AND_FACEBOOK) {
           setSocialCapsFeedback('No se pudo consultar el estado de credenciales en el servidor.');
         }
       } finally {
-        if (notifyPlatform) {
+        if (notifyPlatform && ENABLE_TIKTOK_AND_FACEBOOK) {
           setCheckingSocialCaps(false);
         }
       }
@@ -2603,7 +2687,7 @@ export default function App() {
     if (withSubtitles && geminiConfigured) {
       onProgress?.(`Generando subtítulos...`);
       try {
-        const audioResp = await fetch(`/api/clip-audio/${encodeURIComponent(serverClipId)}`);
+        const audioResp = await fetch(apiUrl(`/api/clip-audio/${encodeURIComponent(serverClipId)}`));
         if (audioResp.ok) {
           const audioBlob = await audioResp.blob();
           const { cues } = await generateSubtitlesFromBlob(audioBlob, safeDur);
@@ -2893,14 +2977,14 @@ export default function App() {
     const cached = preparedCandidateCacheRef.current.get(cacheKey);
     if (cached) {
       try {
-        const avResp = await fetch('/api/media-availability', {
+        const avResp = await fetch(apiUrl('/api/media-availability'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ clipIds: [cached.serverClipId] }),
         });
         if (avResp.ok) {
-          const avData = (await avResp.json()) as { available?: Record<string, boolean> };
-          if (avData.available?.[cached.serverClipId]) {
+          const avParsed = await safeParseJson<{ available?: Record<string, boolean> }>(avResp);
+          if (avParsed.data?.available?.[cached.serverClipId]) {
             return cached;
           }
         }
@@ -2910,52 +2994,71 @@ export default function App() {
       preparedCandidateCacheRef.current.delete(cacheKey);
     }
 
-    const resp = await fetch('/api/extract-clip', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        streamUrl: cand.streamUrl,
-        sourceKind: cand.sourceKind,
-        startTime: cand.startTime,
-        duration: cand.duration,
-        youtubeCookies: cookiesValue,
-        returnMeta: true,
-      }),
-    });
-    if (!resp.ok) {
-      let msg = `No se pudo extraer "${cand.title}".`;
+    let lastErr: Error | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const j = (await resp.json()) as { error?: string };
-        if (j.error) msg = j.error;
-      } catch {
-        // ignore
-      }
-      throw new Error(msg);
-    }
-    const meta = (await resp.json()) as {
-      ok?: boolean;
-      serverClipId?: string;
-      sizeBytes?: number;
-      duration?: number;
-      width?: number;
-      height?: number;
-      mediaUrl?: string;
-    };
-    if (!meta.ok || !meta.serverClipId || !meta.mediaUrl) {
-      throw new Error(`El clip "${cand.title}" no devolvió un video válido.`);
-    }
+        const resp = await fetch(apiUrl('/api/extract-clip'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            streamUrl: cand.streamUrl,
+            sourceKind: cand.sourceKind,
+            startTime: cand.startTime,
+            duration: cand.duration,
+            youtubeCookies: cookiesValue,
+            returnMeta: true,
+          }),
+        });
+        const parsed = await safeParseJson<{
+          ok?: boolean;
+          serverClipId?: string;
+          sizeBytes?: number;
+          duration?: number;
+          width?: number;
+          height?: number;
+          mediaUrl?: string;
+          error?: string;
+        }>(resp);
 
-    const prepared = {
-      serverClipId: meta.serverClipId,
-      sizeBytes: meta.sizeBytes || 0,
-      duration: meta.duration || cand.duration || 30,
-      width: meta.width || 1280,
-      height: meta.height || 720,
-      mediaUrl: meta.mediaUrl,
-    };
-    preparedCandidateCacheRef.current.set(cacheKey, prepared);
-    void fetchStorageStats();
-    return prepared;
+        if (!resp.ok || !parsed.data) {
+          if (parsed.isHtml) {
+            setBackendUnavailable(true);
+          }
+          const msg = formatApiErrorMessage(resp, parsed, `No se pudo extraer "${cand.title}"`);
+          if (attempt === 0 && !parsed.isHtml && resp.status >= 500) {
+            await new Promise((r) => setTimeout(r, 600));
+            continue;
+          }
+          throw new Error(msg);
+        }
+
+        const meta = parsed.data;
+        if (!meta.ok || !meta.serverClipId || !meta.mediaUrl) {
+          throw new Error(meta.error || `El clip "${cand.title}" no devolvió un video válido.`);
+        }
+
+        const resolvedMediaUrl = apiUrl(meta.mediaUrl);
+        const prepared = {
+          serverClipId: meta.serverClipId,
+          sizeBytes: meta.sizeBytes || 0,
+          duration: meta.duration || cand.duration || 30,
+          width: meta.width || 1280,
+          height: meta.height || 720,
+          mediaUrl: resolvedMediaUrl,
+        };
+        preparedCandidateCacheRef.current.set(cacheKey, prepared);
+        void fetchStorageStats();
+        return prepared;
+      } catch (err) {
+        lastErr = err instanceof Error ? err : new Error(`No se pudo extraer "${cand.title}".`);
+        if (attempt === 0 && !lastErr.message.includes('servidor de procesamiento')) {
+          await new Promise((r) => setTimeout(r, 500));
+          continue;
+        }
+        throw lastErr;
+      }
+    }
+    throw lastErr || new Error(`No se pudo extraer "${cand.title}".`);
   };
 
   const fallbackExtractForPreview = async (cand: ClipCandidate) => {
@@ -3297,7 +3400,7 @@ export default function App() {
     }
 
     try {
-      const resp = await fetch('/api/kick/clips', {
+      const resp = await fetch(apiUrl('/api/kick/clips'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -3307,7 +3410,7 @@ export default function App() {
           cursor: opts?.cursor || undefined,
         }),
       });
-      const data = (await resp.json()) as {
+      const parsed = await safeParseJson<{
         ok?: boolean;
         error?: string;
         channelSlug?: string;
@@ -3318,10 +3421,14 @@ export default function App() {
         appliedTime?: string;
         nextCursor?: string | null;
         clips?: ClipCandidate[];
-      };
+      }>(resp);
+      const data = parsed.data;
 
-      if (!resp.ok || !data.ok) {
-        throw new Error(data.error || 'No se pudieron cargar los clips de ese canal de Kick.');
+      if (!resp.ok || !data?.ok) {
+        if (parsed.isHtml) setBackendUnavailable(true);
+        throw new Error(
+          formatApiErrorMessage(resp, parsed, 'No se pudieron cargar los clips de ese canal de Kick')
+        );
       }
 
       const incoming = data.clips || [];
@@ -3431,7 +3538,7 @@ export default function App() {
         end: s.sourceCandidate!.startTime! + (s.sourceCandidate!.duration || s.duration || 32),
       }));
 
-      const resolveResp = await fetch('/api/resolve-link', {
+      const resolveResp = await fetch(apiUrl('/api/resolve-link'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -3441,10 +3548,14 @@ export default function App() {
           seed: Date.now(),
         }),
       });
-      const resolved = (await resolveResp.json()) as ResolveLinkResult;
-      if (!resolveResp.ok || !resolved.ok) {
-        if (resolved.needsYouTubeCookies) setShowCookiesInput(true);
-        throw new Error(resolved.error || 'No se pudo obtener el video desde este enlace.');
+      const parsedResolved = await safeParseJson<ResolveLinkResult>(resolveResp);
+      const resolved = parsedResolved.data;
+      if (!resolveResp.ok || !resolved || !resolved.ok) {
+        if (parsedResolved.isHtml) setBackendUnavailable(true);
+        if (resolved?.needsYouTubeCookies) setShowCookiesInput(true);
+        throw new Error(
+          formatApiErrorMessage(resolveResp, parsedResolved, 'No se pudo obtener el video desde este enlace')
+        );
       }
 
       setResolvedInfo(resolved);
@@ -3456,50 +3567,54 @@ export default function App() {
         (resolved.vodStreamUrl && resolved.vodDuration) ||
         (resolved.vodChatContext?.platform === 'youtube' && resolved.vodDuration)
       ) {
-        const targetStreamRef = resolved.vodStreamUrl || resolved.vodChatContext?.youtubeUrl || trimmed;
-        const vodExclude = [
-          ...excludeRanges,
-          ...sessionsRef.current
-            .filter(
-              (s) =>
-                s.sourceCandidate?.streamUrl === targetStreamRef &&
-                typeof s.sourceCandidate?.startTime === 'number'
-            )
-            .map((s) => ({
-              start: s.sourceCandidate!.startTime!,
-              end: s.sourceCandidate!.startTime! + (s.sourceCandidate!.duration || s.duration || 32),
-            })),
-        ];
+        try {
+          const targetStreamRef = resolved.vodStreamUrl || resolved.vodChatContext?.youtubeUrl || trimmed;
+          const vodExclude = [
+            ...excludeRanges,
+            ...sessionsRef.current
+              .filter(
+                (s) =>
+                  s.sourceCandidate?.streamUrl === targetStreamRef &&
+                  typeof s.sourceCandidate?.startTime === 'number'
+              )
+              .map((s) => ({
+                start: s.sourceCandidate!.startTime!,
+                end: s.sourceCandidate!.startTime! + (s.sourceCandidate!.duration || s.duration || 32),
+              })),
+          ];
 
-        const scanResp = await fetch('/api/scan-highlights', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            streamUrl: resolved.vodStreamUrl,
-            sourceKind:
-              resolved.platform === 'youtube'
-                ? 'youtube'
-                : resolved.platform === 'direct'
-                  ? 'direct'
-                  : 'kick-vod',
-            duration: resolved.vodDuration,
-            count: Math.max(4, clipCount + 1),
-            clipLength: 32,
-            thumbnailUrl: resolved.thumbnailUrl,
-            sourceTitle: resolved.sourceTitle,
-            excludeRanges: vodExclude,
-            seed: Date.now(),
-            criteria: selectionCriteria,
-            vodChatContext: resolved.vodChatContext,
-            youtubeCookies: youtubeCookies.trim() || undefined,
-          }),
-        });
-        const scanData = (await scanResp.json()) as {
-          ok?: boolean;
-          candidates?: ClipCandidate[];
-        };
-        if (scanResp.ok && scanData.ok && scanData.candidates?.length) {
-          vodCandidates.push(...scanData.candidates);
+          const scanResp = await fetch(apiUrl('/api/scan-highlights'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              streamUrl: resolved.vodStreamUrl,
+              sourceKind:
+                resolved.platform === 'youtube'
+                  ? 'youtube'
+                  : resolved.platform === 'direct'
+                    ? 'direct'
+                    : 'kick-vod',
+              duration: resolved.vodDuration,
+              count: Math.max(4, clipCount + 1),
+              clipLength: 32,
+              thumbnailUrl: resolved.thumbnailUrl,
+              sourceTitle: resolved.sourceTitle,
+              excludeRanges: vodExclude,
+              seed: Date.now(),
+              criteria: selectionCriteria,
+              vodChatContext: resolved.vodChatContext,
+              youtubeCookies: youtubeCookies.trim() || undefined,
+            }),
+          });
+          const scanParsed = await safeParseJson<{
+            ok?: boolean;
+            candidates?: ClipCandidate[];
+          }>(scanResp);
+          if (scanResp.ok && scanParsed.data?.ok && scanParsed.data.candidates?.length) {
+            vodCandidates.push(...scanParsed.data.candidates);
+          }
+        } catch {
+          // Non-fatal: still use fallbackCandidates resolved from the link
         }
       }
 
@@ -3596,7 +3711,7 @@ export default function App() {
       setErrorMsg(null);
     }
     try {
-      const resp = await fetch('/api/extract-clip', {
+      const resp = await fetch(apiUrl('/api/extract-clip'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -3608,10 +3723,7 @@ export default function App() {
           returnMeta: true,
         }),
       });
-      if (!resp.ok) {
-        throw new Error('No se pudo volver a extraer este clip desde el origen.');
-      }
-      const meta = (await resp.json()) as {
+      const parsed = await safeParseJson<{
         ok?: boolean;
         serverClipId?: string;
         sizeBytes?: number;
@@ -3619,10 +3731,18 @@ export default function App() {
         width?: number;
         height?: number;
         mediaUrl?: string;
-      };
-      if (!meta.ok || !meta.serverClipId || !meta.mediaUrl) {
-        throw new Error('No se recibió un video válido al regenerar.');
+        error?: string;
+      }>(resp);
+      if (!resp.ok || !parsed.data) {
+        throw new Error(
+          formatApiErrorMessage(resp, parsed, 'No se pudo volver a extraer este clip desde el origen')
+        );
       }
+      const meta = parsed.data;
+      if (!meta.ok || !meta.serverClipId || !meta.mediaUrl) {
+        throw new Error(meta.error || 'No se recibió un video válido al regenerar.');
+      }
+      const resolvedMediaUrl = apiUrl(meta.mediaUrl);
       const sessWatermark = sess.watermarkId
         ? watermarksRef.current.find((w) => w.id === sess.watermarkId) || null
         : null;
@@ -3633,7 +3753,7 @@ export default function App() {
         : null;
       const rebuilt = await buildSessionFromServerClip({
         serverClipId: meta.serverClipId,
-        mediaUrl: meta.mediaUrl,
+        mediaUrl: resolvedMediaUrl,
         sizeBytes: meta.sizeBytes || 0,
         duration: meta.duration || sess.duration || 30,
         width: meta.width || sess.sourceWidth || 1280,
@@ -3974,7 +4094,7 @@ export default function App() {
     }).then(() => refreshVaultStats());
 
     if (mediaIdsToDelete.length > 0) {
-      void fetch('/api/media/delete', {
+      void fetch(apiUrl('/api/media/delete'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ clipIds: mediaIdsToDelete }),
@@ -4055,7 +4175,7 @@ export default function App() {
     void clearVaultClips().then(() => refreshVaultStats());
 
     if (mediaIdsToDelete.length > 0) {
-      void fetch('/api/media/delete', {
+      void fetch(apiUrl('/api/media/delete'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ clipIds: mediaIdsToDelete }),
@@ -4325,25 +4445,27 @@ export default function App() {
       setSavedYouTubeMeta(ytChannel);
     }
 
-    if (
-      tiktokAccount &&
-      (tiktokAccount.openId !== savedTikTokMeta?.openId ||
-        tiktokAccount.displayName !== savedTikTokMeta?.displayName)
-    ) {
-      overrides.linkedTikTok = tiktokAccount;
-      setSavedTikTokMeta(tiktokAccount);
-    }
-
-    if (fbAccount) {
-      const liveFbMeta = buildCurrentFbMeta(fbAccount, selectedFbPageId, null);
+    if (ENABLE_TIKTOK_AND_FACEBOOK) {
       if (
-        liveFbMeta &&
-        (liveFbMeta.id !== savedFacebookMeta?.id ||
-          liveFbMeta.selectedPageId !== savedFacebookMeta?.selectedPageId ||
-          liveFbMeta.selectedPageName !== savedFacebookMeta?.selectedPageName)
+        tiktokAccount &&
+        (tiktokAccount.openId !== savedTikTokMeta?.openId ||
+          tiktokAccount.displayName !== savedTikTokMeta?.displayName)
       ) {
-        overrides.linkedFacebook = liveFbMeta;
-        setSavedFacebookMeta(liveFbMeta);
+        overrides.linkedTikTok = tiktokAccount;
+        setSavedTikTokMeta(tiktokAccount);
+      }
+
+      if (fbAccount) {
+        const liveFbMeta = buildCurrentFbMeta(fbAccount, selectedFbPageId, null);
+        if (
+          liveFbMeta &&
+          (liveFbMeta.id !== savedFacebookMeta?.id ||
+            liveFbMeta.selectedPageId !== savedFacebookMeta?.selectedPageId ||
+            liveFbMeta.selectedPageName !== savedFacebookMeta?.selectedPageName)
+        ) {
+          overrides.linkedFacebook = liveFbMeta;
+          setSavedFacebookMeta(liveFbMeta);
+        }
       }
     }
 
@@ -4423,7 +4545,7 @@ export default function App() {
         createdAt: Date.now(),
       };
 
-      await fetch('/api/watermarks/save', {
+      await fetch(apiUrl('/api/watermarks/save'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: newWm.id, imageDataUrl: newWm.imageDataUrl }),
@@ -4469,7 +4591,7 @@ export default function App() {
           kind: 'page',
           isActive: existingPage.isActive !== false,
         };
-        await fetch('/api/watermarks/save', {
+        await fetch(apiUrl('/api/watermarks/save'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ id: updatedPage.id, imageDataUrl: updatedPage.imageDataUrl }),
@@ -4578,7 +4700,7 @@ export default function App() {
         createdAt: Date.now(),
       };
 
-      await fetch('/api/watermarks/save', {
+      await fetch(apiUrl('/api/watermarks/save'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: newPageWm.id, imageDataUrl: newPageWm.imageDataUrl }),
@@ -4631,7 +4753,7 @@ export default function App() {
     if (selectedWatermarkIdRef.current === wmId) {
       setSelectedWatermarkId('');
     }
-    void fetch('/api/watermarks/delete', {
+    void fetch(apiUrl('/api/watermarks/delete'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: wmId }),
@@ -4696,7 +4818,7 @@ export default function App() {
     setEditWmSaving(true);
     setEditWmError(null);
     try {
-      void fetch('/api/watermarks/save', {
+      void fetch(apiUrl('/api/watermarks/save'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: updatedWm.id, imageDataUrl: updatedWm.imageDataUrl }),
@@ -5059,9 +5181,12 @@ export default function App() {
     sess: GeneratedClipSession,
     initialPlatform: SocialPlatform = 'youtube'
   ) => {
+    const effectivePlatform: SocialPlatform = ENABLE_TIKTOK_AND_FACEBOOK
+      ? initialPlatform
+      : 'youtube';
     setUploadModalSession(sess);
-    setPublishPlatform(initialPlatform);
-    setUploadTitle(buildDefaultShortTitle(sess, initialPlatform));
+    setPublishPlatform(effectivePlatform);
+    setUploadTitle(buildDefaultShortTitle(sess, effectivePlatform));
     setUploadDescription(buildDefaultShortDescription(sess, customHashtags));
     setPublishError(null);
     setPublishSuccess(null);
@@ -5095,7 +5220,7 @@ export default function App() {
     setIsOptimizingCopy(true);
     setPublishError(null);
     try {
-      const resp = await fetch('/api/ai/optimize-copy', {
+      const resp = await fetch(apiUrl('/api/ai/optimize-copy'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -5109,14 +5234,18 @@ export default function App() {
           tone: aiTone,
         }),
       });
-      const data = (await resp.json()) as {
+      const parsed = await safeParseJson<{
         ok?: boolean;
         title?: string;
         description?: string;
         error?: string;
-      };
-      if (!resp.ok || !data.ok || !data.title) {
-        throw new Error(data.error || 'No se pudo mejorar el texto con IA.');
+      }>(resp);
+      const data = parsed.data;
+      if (!resp.ok || !data?.ok || !data.title) {
+        if (parsed.isHtml) setBackendUnavailable(true);
+        throw new Error(
+          formatApiErrorMessage(resp, parsed, 'No se pudo mejorar el texto con IA.')
+        );
       }
 
       const nextTitle =
@@ -5222,14 +5351,15 @@ export default function App() {
     try {
       // Ensure the rendered MP4 exists on server before uploading (transparently restore from IndexedDB vault if server restarted)
       try {
-        const avRes = await fetch('/api/media-availability', {
+        const avRes = await fetch(apiUrl('/api/media-availability'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ clipIds: [uploadModalSession.renderedClipId] }),
         });
-        const avJson = avRes.ok
-          ? ((await avRes.json()) as { available?: Record<string, boolean> })
+        const parsedAv = avRes.ok
+          ? await safeParseJson<{ available?: Record<string, boolean> }>(avRes)
           : null;
+        const avJson = parsedAv?.data || null;
         if (!avJson?.available?.[uploadModalSession.renderedClipId]) {
           const vaultedBlob = await getVaultClipBlob(
             buildRenderedVaultKeys({
@@ -5262,7 +5392,7 @@ export default function App() {
         const customTagNames = normalizeHashtagsList(customHashtags).map((t) =>
           t.replace(/^#/, '')
         );
-        const resp = await fetch('/api/youtube/upload', {
+        const resp = await fetch(apiUrl('/api/youtube/upload'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -5280,24 +5410,28 @@ export default function App() {
           }),
         });
 
-        const data = (await resp.json()) as {
+        const parsed = await safeParseJson<{
           ok?: boolean;
           videoId?: string;
           watchUrl?: string;
           privacyStatus?: YouTubePrivacyStatus;
           error?: string;
-        };
+        }>(resp);
+        const data = parsed.data;
 
         if (resp.status === 401) {
           clearYouTubeAccessToken();
           setYtToken(null);
           setYtChannel(null);
           setYtNeedsReconnect(true);
-          throw new Error(data.error || 'La sesión de YouTube expiró. Vuelve a conectar tu canal.');
+          throw new Error(data?.error || 'La sesión de YouTube expiró. Vuelve a conectar tu canal.');
         }
 
-        if (!resp.ok || !data.ok || !data.videoId || !data.watchUrl) {
-          throw new Error(data.error || 'No se pudo subir el Short a YouTube.');
+        if (!resp.ok || !data?.ok || !data.videoId || !data.watchUrl) {
+          if (parsed.isHtml) setBackendUnavailable(true);
+          throw new Error(
+            formatApiErrorMessage(resp, parsed, 'No se pudo subir el Short a YouTube.')
+          );
         }
 
         const record: SocialUploadRecord = {
@@ -5316,7 +5450,7 @@ export default function App() {
           throw new Error('Conecta tu cuenta de TikTok primero para poder subir el clip.');
         }
         const caption = `${cleanTitle}\n\n${finalDescription}`.trim().slice(0, 2200);
-        const resp = await fetch('/api/tiktok/upload', {
+        const resp = await fetch(apiUrl('/api/tiktok/upload'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -5329,23 +5463,26 @@ export default function App() {
             publishMode: tiktokPublishMode,
           }),
         });
-        const data = (await resp.json()) as {
+        const parsed = await safeParseJson<{
           ok?: boolean;
           publishId?: string;
           postUrl?: string;
           statusLabel?: string;
           error?: string;
-        };
+        }>(resp);
+        const data = parsed.data;
 
         if (resp.status === 401) {
           clearSocialSessionToken('tiktok');
           setTiktokToken(null);
           setTiktokAccount(null);
-          throw new Error(data.error || 'La sesión de TikTok expiró. Vuelve a conectar tu cuenta.');
+          throw new Error(data?.error || 'La sesión de TikTok expiró. Vuelve a conectar tu cuenta.');
         }
 
-        if (!resp.ok || !data.ok) {
-          throw new Error(data.error || 'No se pudo publicar el clip en TikTok.');
+        if (!resp.ok || !data?.ok) {
+          throw new Error(
+            formatApiErrorMessage(resp, parsed, 'No se pudo publicar el clip en TikTok.')
+          );
         }
 
         const record: SocialUploadRecord = {
@@ -5368,7 +5505,7 @@ export default function App() {
           throw new Error('Selecciona una Página de Facebook válida para publicar Reels.');
         }
         const fbDesc = `${cleanTitle}\n\n${finalDescription}`.trim().slice(0, 2200);
-        const resp = await fetch('/api/facebook/upload', {
+        const resp = await fetch(apiUrl('/api/facebook/upload'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -5380,23 +5517,26 @@ export default function App() {
             description: fbDesc,
           }),
         });
-        const data = (await resp.json()) as {
+        const parsed = await safeParseJson<{
           ok?: boolean;
           postId?: string;
           postUrl?: string;
           statusLabel?: string;
           error?: string;
-        };
+        }>(resp);
+        const data = parsed.data;
 
         if (resp.status === 401) {
           clearSocialSessionToken('facebook');
           setFbToken(null);
           setFbAccount(null);
-          throw new Error(data.error || 'La sesión de Facebook expiró. Vuelve a conectar tu cuenta.');
+          throw new Error(data?.error || 'La sesión de Facebook expiró. Vuelve a conectar tu cuenta.');
         }
 
-        if (!resp.ok || !data.ok || !data.postUrl) {
-          throw new Error(data.error || 'No se pudo publicar el Reel en Facebook.');
+        if (!resp.ok || !data?.ok || !data.postUrl) {
+          throw new Error(
+            formatApiErrorMessage(resp, parsed, 'No se pudo publicar el Reel en Facebook.')
+          );
         }
 
         const record: SocialUploadRecord = {
@@ -5645,7 +5785,7 @@ export default function App() {
               </div>
               <div>
                 <h2 className="font-display text-sm sm:text-base font-bold text-white">
-                  Configuración de publicación, hashtags y cuentas
+                  Configuración de publicación, hashtags y {ENABLE_TIKTOK_AND_FACEBOOK ? 'cuentas' : 'YouTube'}
                 </h2>
                 <p className="text-xs text-slate-400 flex flex-wrap items-center gap-1.5">
                   {authUser ? (
@@ -5654,11 +5794,13 @@ export default function App() {
                       <span className="text-emerald-300 font-medium">
                         Perfil sincronizado ({authUser.email})
                       </span>
-                      <span>· Independiente de las cuentas que vincules en tus redes.</span>
+                      <span>
+                        · Independiente de {ENABLE_TIKTOK_AND_FACEBOOK ? 'las cuentas que vincules en tus redes' : 'tu canal de YouTube'}.
+                      </span>
                     </>
                   ) : (
                     <span>
-                      Inicia sesión arriba para guardar tus redes, hashtags y clips en tu perfil (puedes usar cuentas distintas en cada red).
+                      Inicia sesión arriba para guardar {ENABLE_TIKTOK_AND_FACEBOOK ? 'tus redes, hashtags y clips' : 'tu canal de YouTube, hashtags y clips'} en tu perfil.
                     </span>
                   )}
                 </p>
@@ -5670,14 +5812,18 @@ export default function App() {
                 <span className={ytToken ? 'text-emerald-400' : savedYouTubeMeta ? 'text-amber-300' : 'text-slate-400'}>
                   YouTube {ytToken ? 'OK' : savedYouTubeMeta ? 'Guardado' : '·'}
                 </span>
-                <span className="text-slate-600">/</span>
-                <span className={tiktokToken ? 'text-emerald-400' : savedTikTokMeta ? 'text-amber-300' : 'text-slate-400'}>
-                  TikTok {tiktokToken ? 'OK' : savedTikTokMeta ? 'Guardado' : '·'}
-                </span>
-                <span className="text-slate-600">/</span>
-                <span className={fbToken ? 'text-emerald-400' : savedFacebookMeta ? 'text-amber-300' : 'text-slate-400'}>
-                  Facebook {fbToken ? 'OK' : savedFacebookMeta ? 'Guardado' : '·'}
-                </span>
+                {ENABLE_TIKTOK_AND_FACEBOOK && (
+                  <>
+                    <span className="text-slate-600">/</span>
+                    <span className={tiktokToken ? 'text-emerald-400' : savedTikTokMeta ? 'text-amber-300' : 'text-slate-400'}>
+                      TikTok {tiktokToken ? 'OK' : savedTikTokMeta ? 'Guardado' : '·'}
+                    </span>
+                    <span className="text-slate-600">/</span>
+                    <span className={fbToken ? 'text-emerald-400' : savedFacebookMeta ? 'text-amber-300' : 'text-slate-400'}>
+                      Facebook {fbToken ? 'OK' : savedFacebookMeta ? 'Guardado' : '·'}
+                    </span>
+                  </>
+                )}
               </div>
               <button
                 type="button"
@@ -5746,8 +5892,14 @@ export default function App() {
                 </p>
               </div>
 
-              {/* 3-Platform Account Connection Grid */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {/* Platform Account Connection Grid */}
+              <div
+                className={
+                  ENABLE_TIKTOK_AND_FACEBOOK
+                    ? 'grid grid-cols-1 md:grid-cols-3 gap-3'
+                    : 'grid grid-cols-1 max-w-md gap-3'
+                }
+              >
                 {/* YouTube */}
                 {(() => {
                   const displayYt = ytChannel || savedYouTubeMeta;
@@ -5838,6 +5990,8 @@ export default function App() {
                   );
                 })()}
 
+                {ENABLE_TIKTOK_AND_FACEBOOK && (
+                  <>
                 {/* TikTok */}
                 {(() => {
                   const displayTt = tiktokAccount || savedTikTokMeta;
@@ -6112,10 +6266,12 @@ export default function App() {
                     </div>
                   );
                 })()}
+                  </>
+                )}
               </div>
 
               {/* Beginner-friendly Expandable Step-by-Step Guide for Facebook / TikTok */}
-              {openSocialGuide && (() => {
+              {ENABLE_TIKTOK_AND_FACEBOOK && openSocialGuide && (() => {
                 const rawUri =
                   openSocialGuide === 'facebook'
                     ? socialCaps.facebookRedirectUri ||
@@ -7514,6 +7670,28 @@ export default function App() {
             </div>
           )}
 
+          {/* Static Host Notice (GitHub Pages without Node/FFmpeg server) */}
+          {backendUnavailable && !dismissedStaticBanner && (
+            <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-400/35 text-xs text-amber-100 flex items-start justify-between gap-3">
+              <div className="space-y-1">
+                <p className="font-semibold text-amber-200">
+                  Modo web estática (sin servidor Node/FFmpeg conectado)
+                </p>
+                <p className="text-amber-100/90 leading-relaxed">
+                  Estás viendo CapaClip en un hosting estático (por ejemplo GitHub Pages). La edición local de videos que subas desde tu dispositivo, marcas de agua y tu sesión en la nube funcionan aquí, pero la extracción automática desde enlaces de Kick/YouTube/Twitch y el renderizado FFmpeg en servidor requieren ejecutar el servidor Node (<code className="px-1 py-0.5 rounded bg-black/30">npm start</code>) o configurar <code className="px-1 py-0.5 rounded bg-black/30">VITE_API_BASE_URL</code>.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDismissedStaticBanner(true)}
+                className="text-amber-200 hover:text-white shrink-0"
+                aria-label="Cerrar aviso"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
           {/* Error Feedback */}
           {errorMsg && (
             <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs sm:text-sm text-rose-200 flex items-start justify-between gap-3">
@@ -7922,8 +8100,8 @@ export default function App() {
                     statusLabel: 'Subido',
                   }
                 : undefined);
-            const ttUpload = sess.uploads?.tiktok;
-            const fbUpload = sess.uploads?.facebook;
+            const ttUpload = ENABLE_TIKTOK_AND_FACEBOOK ? sess.uploads?.tiktok : undefined;
+            const fbUpload = ENABLE_TIKTOK_AND_FACEBOOK ? sess.uploads?.facebook : undefined;
             const uploadedCount = [ytUpload, ttUpload, fbUpload].filter(Boolean).length;
             const isPublishedAnywhere = uploadedCount > 0;
             const isSessionSelected = selectedSessionIds.has(sess.id);
@@ -7939,7 +8117,7 @@ export default function App() {
                       : 'bg-[#121620] border-[#222A3A]'
                 }`}
               >
-                {/* Selection Checkbox, Publication State & Multi-Platform Status Strip */}
+                {/* Selection Checkbox, Publication State & Platform Status Strip */}
                 <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#1E2534]">
                   <div className="flex items-center gap-2">
                     <button
@@ -7966,7 +8144,9 @@ export default function App() {
                         }`}
                       />
                       {isPublishedAnywhere
-                        ? `Publicado (${uploadedCount}/3 redes)`
+                        ? ENABLE_TIKTOK_AND_FACEBOOK
+                          ? `Publicado (${uploadedCount}/3 redes)`
+                          : 'Publicado en YouTube'
                         : 'Sin publicar'}
                     </span>
                   </div>
@@ -7996,7 +8176,9 @@ export default function App() {
                             'bg-blue-500/20 border-blue-400/50 text-blue-200 hover:bg-blue-500/30',
                         },
                       ] as const
-                    ).map((plat) =>
+                    )
+                      .filter((plat) => ENABLE_TIKTOK_AND_FACEBOOK || plat.id === 'youtube')
+                      .map((plat) =>
                       plat.record?.postUrl ? (
                         <a
                           key={plat.id}
@@ -8114,13 +8296,14 @@ export default function App() {
                     </div>
                   ) : sess.renderedUrl && !sess.isRendering ? (
                     <video
-                      key={sess.renderedUrl}
+                      key={sess.id}
                       src={sess.renderedUrl}
                       controls
                       playsInline
                       preload="metadata"
                       poster={sess.thumbnailUrl}
-                      onError={() => {
+                      onError={(e) => {
+                        if (e.currentTarget.error?.code === 1) return;
                         void getVaultClipBlob(
                           buildRenderedVaultKeys({
                             sessionId: sess.id,
@@ -8545,17 +8728,31 @@ export default function App() {
 
                 {/* Error Notice & Retry */}
                 {sess.renderError && !isExpired && (
-                  <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-[11px] text-rose-200 flex items-center justify-between gap-2">
-                    <span className="truncate">{sess.renderError}</span>
+                  <div
+                    className={`p-2.5 rounded-lg border text-[11px] flex items-center justify-between gap-2 ${
+                      sess.rawMediaUrl
+                        ? 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                        : 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                    }`}
+                  >
+                    <span className="truncate" title={sess.renderError}>
+                      {sess.rawMediaUrl
+                        ? 'Clip listo para ver y descargar · falta compilar el MP4 final'
+                        : sess.renderError}
+                    </span>
                     <button
                       type="button"
                       onClick={() =>
                         void renderSessionMp4(sess, orientation, exportResolution)
                       }
-                      className="text-rose-300 hover:text-white font-semibold flex items-center gap-1 shrink-0"
+                      className={`font-semibold flex items-center gap-1 shrink-0 ${
+                        sess.rawMediaUrl
+                          ? 'text-amber-200 hover:text-white'
+                          : 'text-rose-300 hover:text-white'
+                      }`}
                     >
                       <RefreshCw className="w-3 h-3" />
-                      <span>Reintentar</span>
+                      <span>{sess.rawMediaUrl ? 'Generar MP4' : 'Reintentar'}</span>
                     </button>
                   </div>
                 )}
@@ -8616,14 +8813,24 @@ export default function App() {
                               ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/45 text-emerald-200'
                               : 'bg-[#1A2130] hover:bg-[#232D42] border-[#2B354B] text-white'
                           }`}
-                          title="Publicar en YouTube Shorts, TikTok o Facebook Reels"
+                          title={
+                            ENABLE_TIKTOK_AND_FACEBOOK
+                              ? 'Publicar en YouTube Shorts, TikTok o Facebook Reels'
+                              : 'Publicar en YouTube Shorts'
+                          }
                         >
                           <Share2
                             className={`w-4 h-4 shrink-0 ${
                               isPublishedAnywhere ? 'text-emerald-400' : 'text-rose-400'
                             }`}
                           />
-                          <span>{isPublishedAnywhere ? 'Publicar otra red' : 'Publicar'}</span>
+                          <span>
+                            {isPublishedAnywhere
+                              ? ENABLE_TIKTOK_AND_FACEBOOK
+                                ? 'Publicar otra red'
+                                : 'Ver / Publicar'
+                              : 'Publicar'}
+                          </span>
                         </button>
                       )}
                       {!matchesGlobalFormat && sess.mediaAvailable === true && (
@@ -9167,7 +9374,9 @@ export default function App() {
                     id="publish-modal-title"
                     className="font-display text-base font-bold text-white"
                   >
-                    Publicar clip en redes sociales
+                    {ENABLE_TIKTOK_AND_FACEBOOK
+                      ? 'Publicar clip en redes sociales'
+                      : 'Publicar en YouTube Shorts'}
                   </h2>
                 </div>
                 <button
@@ -9183,40 +9392,42 @@ export default function App() {
 
               <div className="p-5 space-y-4 max-h-[84dvh] overflow-y-auto">
                 {/* Platform Switcher Tabs */}
-                <div className="grid grid-cols-3 gap-2 p-1 rounded-xl bg-[#0B0D11] border border-[#222A3A]">
-                  {(
-                    [
-                      { id: 'youtube' as const, label: 'YouTube Shorts' },
-                      { id: 'tiktok' as const, label: 'TikTok' },
-                      { id: 'facebook' as const, label: 'Facebook Reels' },
-                    ] as const
-                  ).map((tab) => {
-                    const isDone = Boolean(currentModalSession.uploads?.[tab.id]);
-                    const isActive = publishPlatform === tab.id;
-                    return (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        disabled={isPublishing}
-                        onClick={() => handleSwitchModalPlatform(tab.id)}
-                        className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
-                          isActive
-                            ? 'bg-[#E11D48] text-white'
-                            : 'text-slate-300 hover:bg-[#171D2B] hover:text-white'
-                        }`}
-                      >
-                        {isDone && (
-                          <Check
-                            className={`w-3.5 h-3.5 shrink-0 ${
-                              isActive ? 'text-white' : 'text-emerald-400'
-                            }`}
-                          />
-                        )}
-                        <span className="truncate">{tab.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
+                {ENABLE_TIKTOK_AND_FACEBOOK && (
+                  <div className="grid grid-cols-3 gap-2 p-1 rounded-xl bg-[#0B0D11] border border-[#222A3A]">
+                    {(
+                      [
+                        { id: 'youtube' as const, label: 'YouTube Shorts' },
+                        { id: 'tiktok' as const, label: 'TikTok' },
+                        { id: 'facebook' as const, label: 'Facebook Reels' },
+                      ] as const
+                    ).map((tab) => {
+                      const isDone = Boolean(currentModalSession.uploads?.[tab.id]);
+                      const isActive = publishPlatform === tab.id;
+                      return (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          disabled={isPublishing}
+                          onClick={() => handleSwitchModalPlatform(tab.id)}
+                          className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                            isActive
+                              ? 'bg-[#E11D48] text-white'
+                              : 'text-slate-300 hover:bg-[#171D2B] hover:text-white'
+                          }`}
+                        >
+                          {isDone && (
+                            <Check
+                              className={`w-3.5 h-3.5 shrink-0 ${
+                                isActive ? 'text-white' : 'text-emerald-400'
+                              }`}
+                            />
+                          )}
+                          <span className="truncate">{tab.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
                 {alreadyUploadedRecord && !publishSuccess && (
                   <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/35 text-xs text-emerald-200 flex items-center justify-between gap-3">
@@ -9548,7 +9759,9 @@ export default function App() {
                 {currentModalSession.renderedOrientation === 'horizontal' && !publishSuccess && (
                   <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 flex items-center justify-between gap-3">
                     <span>
-                      Este MP4 está en 16:9. Para Shorts/Reels/TikTok verticales funciona mejor en Vertical 9:16.
+                      {ENABLE_TIKTOK_AND_FACEBOOK
+                        ? 'Este MP4 está en 16:9. Para Shorts/Reels/TikTok verticales funciona mejor en Vertical 9:16.'
+                        : 'Este MP4 está en 16:9. Para YouTube Shorts funciona mejor en Vertical 9:16.'}
                     </span>
                     <button
                       type="button"
@@ -9977,7 +10190,7 @@ export default function App() {
                   </div>
                 ) : candidatePreview.mediaUrl ? (
                   <FastClipVideo
-                    key={candidatePreview.mediaUrl}
+                    key={candidatePreview.cand.id}
                     src={candidatePreview.mediaUrl}
                     poster={candidatePreview.cand.thumbnailUrl}
                     controls

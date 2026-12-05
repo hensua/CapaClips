@@ -901,7 +901,39 @@ async function scanYouTubeLiveChatPeaks(params: {
 
 async function createServer() {
   const app = express();
+
+  // Allow optional static hosting (e.g. GitHub Pages + VITE_API_BASE_URL) to talk to the API server
+  app.use('/api', (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type,Authorization,Range,X-Server-Clip-Id,X-Render-Spec-Id,X-Render-Spec,X-Return-Meta,X-Upload-Id,X-File-Name,X-Media-Kind'
+    );
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Range,Content-Length,Accept-Ranges,X-Server-Clip-Id');
+    if (req.method === 'OPTIONS') {
+      return res.status(204).end();
+    }
+    return next();
+  });
+
   app.use(express.json({ limit: '35mb' }));
+
+  // Serialize heavy FFmpeg render compositing to prevent container OOM kills (exit 137) when multiple clips render concurrently
+  let renderChain: Promise<void> = Promise.resolve();
+  const withRenderLock = async <T,>(fn: () => Promise<T>): Promise<T> => {
+    const prev = renderChain;
+    let release!: () => void;
+    renderChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
@@ -3218,7 +3250,14 @@ async function createServer() {
         const isHlsOrTs = targetUrl.includes('.m3u8') || targetUrl.includes('.ts');
         const isRemoteHttp = /^https?:\/\//i.test(targetUrl);
         const ffmpegHttpArgs = isRemoteHttp
-          ? ['-user_agent', KICK_BROWSER_UA, '-rw_timeout', '15000000']
+          ? [
+              '-user_agent',
+              KICK_BROWSER_UA,
+              '-headers',
+              'Referer: https://kick.com/\r\nOrigin: https://kick.com\r\n',
+              '-rw_timeout',
+              '15000000',
+            ]
           : [];
 
         const tryCopy = async (inputSource: string, withAdtsBsf: boolean, withHttpOpts: boolean) => {
@@ -3265,6 +3304,10 @@ async function createServer() {
               '-loglevel',
               'error',
               '-y',
+              '-fflags',
+              '+genpts',
+              '-err_detect',
+              'ignore_err',
               ...(withHttpOpts ? ffmpegHttpArgs : []),
               ...seekArgs,
               '-i',
@@ -3281,6 +3324,8 @@ async function createServer() {
               'libx264',
               '-preset',
               clipDur > 90 ? 'ultrafast' : 'superfast',
+              '-threads',
+              '2',
               '-crf',
               '22',
               '-maxrate',
@@ -3344,10 +3389,21 @@ async function createServer() {
           if (!ok) {
             try {
               const ytDlp = await ensureYtDlp();
+              const secStart = hasStart && startTime !== undefined ? Math.max(0, startTime) : 0;
+              const sectionArgs =
+                hasStart || clipDur <= 300
+                  ? [
+                      '--download-sections',
+                      `*${secStart}-${Math.max(1, secStart + clipDur)}`,
+                    ]
+                  : [];
               const dl = await runExec(
                 ytDlp,
                 [
                   '--no-playlist',
+                  '--add-header',
+                  'Referer:https://kick.com/',
+                  ...sectionArgs,
                   '--merge-output-format',
                   'mp4',
                   '-o',
@@ -3672,7 +3728,17 @@ async function createServer() {
       // Layers stored top-to-bottom; render bottom-to-top
       const orderedBottomUp = [...visualLayers].reverse();
       const rects = orderedBottomUp.map(calcRect);
-      const baseFilterParts: string[] = ['[0:v]setpts=PTS-STARTPTS[vin]'];
+      const firstFull =
+        rects.length > 0 &&
+        rects[0].destX === 0 &&
+        rects[0].destY === 0 &&
+        rects[0].boxW === outW &&
+        rects[0].boxH === outH;
+      const baseFilterParts: string[] = [
+        rects.length > 1 || !firstFull
+          ? '[0:v]setpts=PTS-STARTPTS,fps=30[vin]'
+          : '[0:v]setpts=PTS-STARTPTS[vin]',
+      ];
 
       const scaleFlag = srcDur > 90 ? 'bilinear' : 'bicubic';
 
@@ -3700,7 +3766,7 @@ async function createServer() {
         return Math.abs(expectedX - outW) <= rects.length * 4;
       })();
 
-      if (rects.length === 1 && rects[0].destX === 0 && rects[0].destY === 0 && rects[0].boxW === outW && rects[0].boxH === outH) {
+      if (rects.length === 1 && firstFull) {
         const r = rects[0];
         baseFilterParts.push(
           `[vin]crop=${r.sw}:${r.sh}:${r.sx}:${r.sy},scale=${outW}:${outH}:flags=${scaleFlag},setsar=1[comp]`
@@ -3750,11 +3816,6 @@ async function createServer() {
         if (rects.length > 1) {
           baseFilterParts.push(`[vin]split=${rects.length}${splitTags}`);
         }
-        const firstFull =
-          rects[0].destX === 0 &&
-          rects[0].destY === 0 &&
-          rects[0].boxW === outW &&
-          rects[0].boxH === outH;
         if (!firstFull) {
           baseFilterParts.push(`color=c=0x07090D:s=${outW}x${outH}:r=30:d=${(srcDur + 5).toFixed(2)}[bg0]`);
         }
@@ -3762,7 +3823,8 @@ async function createServer() {
         rects.forEach((r, idx) => {
           const inTag = rects.length === 1 ? '[vin]' : `[vs${idx}]`;
           const layerTag = `[vl${idx}]`;
-          const bw = r.borderWidth > 0 ? Math.max(2, Math.round((r.borderWidth * outW) / 1920)) : 0;
+          const rawBw = r.borderWidth > 0 ? Math.max(2, Math.round((r.borderWidth * outW) / 1920)) : 0;
+          const bw = rawBw > 0 ? Math.min(rawBw, Math.max(1, Math.floor(Math.min(r.boxW, r.boxH) / 4))) : 0;
           const cleanHex = /^#[0-9a-fA-F]{6}$/.test(r.borderColor)
             ? `0x${r.borderColor.slice(1)}`
             : '0xE11D48';
@@ -3884,13 +3946,21 @@ async function createServer() {
           ? 'ultrafast'
           : 'veryfast';
 
-      const runRenderPass = (withSubs: boolean, withAudio: boolean) => {
-        const parts = [...baseFilterParts];
+      const runRenderPass = (
+        withSubs: boolean,
+        withAudio: boolean,
+        overrideOpts?: { preset?: string; threads?: number; lowMem?: boolean }
+      ) => {
+        const parts = overrideOpts?.lowMem
+          ? baseFilterParts.map((p) => p.replace(/flags=(bicubic|lanczos)/g, 'flags=bilinear'))
+          : [...baseFilterParts];
         if (withSubs && hasAssFile) {
           parts.push(`${compTag}ass='${escAss}',format=yuv420p[outv]`);
         } else {
           parts.push(`${compTag}format=yuv420p[outv]`);
         }
+        const passPreset = overrideOpts?.preset || preset;
+        const passThreads = overrideOpts?.threads ?? (is4k ? 2 : 2);
         const args = [
           '-hide_banner',
           '-loglevel',
@@ -3898,6 +3968,8 @@ async function createServer() {
           '-y',
           '-fflags',
           '+genpts',
+          '-err_detect',
+          'ignore_err',
           '-i',
           inPath,
           ...resolvedWms.flatMap((entry) => ['-i', entry.path]),
@@ -3911,8 +3983,9 @@ async function createServer() {
           '-c:v',
           'libx264',
           '-preset',
-          preset,
-          ...(is4k ? ['-threads', '2'] : []),
+          passPreset,
+          '-threads',
+          String(passThreads),
           '-crf',
           is4k ? '20' : '21',
           '-maxrate',
@@ -3931,27 +4004,39 @@ async function createServer() {
         return runExec('ffmpeg', args, 360_000);
       };
 
-      let renderRes = await runRenderPass(hasAssFile, hasAudio);
-      if (
-        (renderRes.code !== 0 || !fs.existsSync(outPath) || fs.statSync(outPath).size === 0) &&
-        hasAssFile
-      ) {
-        fs.promises.unlink(outPath).catch(() => {});
-        renderRes = await runRenderPass(false, hasAudio);
-      }
-      if (
-        (renderRes.code !== 0 || !fs.existsSync(outPath) || fs.statSync(outPath).size === 0) &&
-        hasAudio
-      ) {
-        fs.promises.unlink(outPath).catch(() => {});
-        renderRes = await runRenderPass(false, false);
-      }
+      let renderRes = await withRenderLock(async () => {
+        let resPass = await runRenderPass(hasAssFile, hasAudio);
+        const isOutOk = () =>
+          resPass.code === 0 && fs.existsSync(outPath) && fs.statSync(outPath).size > 2048;
+
+        if (!isOutOk() && hasAssFile) {
+          await fs.promises.unlink(outPath).catch(() => {});
+          resPass = await runRenderPass(false, hasAudio);
+        }
+        if (!isOutOk()) {
+          await fs.promises.unlink(outPath).catch(() => {});
+          resPass = await runRenderPass(false, hasAudio, {
+            preset: 'ultrafast',
+            threads: 1,
+            lowMem: true,
+          });
+        }
+        if (!isOutOk() && hasAudio) {
+          await fs.promises.unlink(outPath).catch(() => {});
+          resPass = await runRenderPass(false, false, {
+            preset: 'ultrafast',
+            threads: 1,
+            lowMem: true,
+          });
+        }
+        return resPass;
+      });
 
       if (renderRes.code !== 0 || !fs.existsSync(outPath) || fs.statSync(outPath).size === 0) {
         cleanup();
         return res.status(422).json({
           error: 'No se pudo renderizar el video compuesto.',
-          detail: renderRes.stderr.slice(0, 320),
+          detail: renderRes.stderr.slice(-400).trim(),
         });
       }
 
@@ -4825,7 +4910,7 @@ async function createServer() {
 
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Type', 'video/mp4');
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
 
     if (rangeHeader) {
       const m = rangeHeader.match(/bytes=(\d+)-(\d*)/);
@@ -4842,6 +4927,7 @@ async function createServer() {
       res.setHeader('Content-Length', String(chunkSize));
       const rs = fs.createReadStream(clipPath, { start, end });
       rs.on('error', () => res.end());
+      res.on('close', () => rs.destroy());
       return rs.pipe(res);
     }
 
@@ -4852,12 +4938,14 @@ async function createServer() {
       res.setHeader('Content-Length', String(end + 1));
       const rs = fs.createReadStream(clipPath, { start: 0, end });
       rs.on('error', () => res.end());
+      res.on('close', () => rs.destroy());
       return rs.pipe(res);
     }
 
     res.setHeader('Content-Length', String(total));
     const rs = fs.createReadStream(clipPath);
     rs.on('error', () => res.end());
+    res.on('close', () => rs.destroy());
     return rs.pipe(res);
   });
 

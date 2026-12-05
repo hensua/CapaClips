@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
+import { apiUrl } from '../utils/api';
 
 export interface FastClipVideoProps {
   src: string;
@@ -69,6 +70,12 @@ export const FastClipVideo: React.FC<FastClipVideoProps> = ({
   const fatalReportedRef = useRef(false);
   const seekAppliedRef = useRef(false);
 
+  // Keep latest callbacks and autoPlay in refs so parent re-renders never destroy an active HLS playback instance
+  const onStreamFatalErrorRef = useRef(onStreamFatalError);
+  onStreamFatalErrorRef.current = onStreamFatalError;
+  const autoPlayRef = useRef(autoPlay);
+  autoPlayRef.current = autoPlay;
+
   useEffect(() => {
     setUseProxyFallback(false);
     fatalReportedRef.current = false;
@@ -78,9 +85,9 @@ export const FastClipVideo: React.FC<FastClipVideoProps> = ({
   const effectiveSrc = useMemo(() => {
     if (!src) return '';
     if (useProxyFallback && /^https:\/\//i.test(src)) {
-      return `/api/kick/clip-stream?url=${encodeURIComponent(src)}`;
+      return apiUrl(`/api/kick/clip-stream?url=${encodeURIComponent(src)}`);
     }
-    return src;
+    return src.startsWith('/api/') ? apiUrl(src) : src;
   }, [src, useProxyFallback]);
 
   const setCombinedRef = (node: HTMLVideoElement | null) => {
@@ -97,6 +104,8 @@ export const FastClipVideo: React.FC<FastClipVideoProps> = ({
     const hlsSource = isHlsUrl(effectiveSrc);
     let hlsInstance: Hls | null = null;
     let cancelled = false;
+    let networkRecoveries = 0;
+    let mediaRecoveries = 0;
 
     const triggerProxyOrFatal = () => {
       if (cancelled) return;
@@ -106,7 +115,7 @@ export const FastClipVideo: React.FC<FastClipVideoProps> = ({
       }
       if (!fatalReportedRef.current) {
         fatalReportedRef.current = true;
-        onStreamFatalError?.();
+        onStreamFatalErrorRef.current?.();
       }
     };
 
@@ -114,34 +123,55 @@ export const FastClipVideo: React.FC<FastClipVideoProps> = ({
       hlsInstance = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
-        maxBufferLength: 18,
-        maxMaxBufferLength: 35,
+        maxBufferLength: 24,
+        maxMaxBufferLength: 45,
+        fragLoadingMaxRetry: 3,
+        fragLoadingTimeOut: 20000,
+        manifestLoadingMaxRetry: 2,
         startPosition:
           typeof startTimeOffset === 'number' && startTimeOffset > 0 ? startTimeOffset : -1,
       });
 
       hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => {
         if (cancelled) return;
-        if (autoPlay) {
+        if (autoPlayRef.current) {
           el.play().catch(() => {});
         }
       });
 
       hlsInstance.on(Hls.Events.ERROR, (_event, data) => {
-        if (data?.fatal) {
-          hlsInstance?.destroy();
-          hlsInstance = null;
-          triggerProxyOrFatal();
+        if (!data?.fatal || cancelled || !hlsInstance) return;
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRecoveries < 1) {
+          networkRecoveries += 1;
+          try {
+            hlsInstance.startLoad();
+            return;
+          } catch {
+            // Fall through to destroy
+          }
         }
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries < 1) {
+          mediaRecoveries += 1;
+          try {
+            hlsInstance.recoverMediaError();
+            return;
+          } catch {
+            // Fall through to destroy
+          }
+        }
+        hlsInstance.destroy();
+        hlsInstance = null;
+        triggerProxyOrFatal();
       });
 
       hlsInstance.loadSource(effectiveSrc);
       hlsInstance.attachMedia(el);
     } else {
-      if (el.src !== effectiveSrc) {
+      const currentAttr = el.getAttribute('src') || '';
+      if (el.src !== effectiveSrc && currentAttr !== effectiveSrc) {
         el.src = effectiveSrc;
       }
-      if (autoPlay) {
+      if (autoPlayRef.current && el.paused) {
         el.play().catch(() => {});
       }
     }
@@ -153,7 +183,7 @@ export const FastClipVideo: React.FC<FastClipVideoProps> = ({
         hlsInstance = null;
       }
     };
-  }, [effectiveSrc, src, useProxyFallback, autoPlay, startTimeOffset, onStreamFatalError]);
+  }, [effectiveSrc, src, useProxyFallback, startTimeOffset]);
 
   return (
     <video

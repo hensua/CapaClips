@@ -1,4 +1,5 @@
 import { FacebookAccountInfo, TikTokAccountInfo } from '../types/editor';
+import { apiUrl, formatApiErrorMessage, safeParseJson } from './api';
 
 export type ThirdPartyPlatform = 'tiktok' | 'facebook';
 
@@ -44,18 +45,23 @@ export async function connectSocialPlatform(
   account: TikTokAccountInfo | FacebookAccountInfo;
 }> {
   const qs = options?.reauth ? '?reauth=1' : '';
-  const urlResp = await fetch(`/api/oauth/${platform}/url${qs}`);
-  const urlData = (await urlResp.json()) as {
+  const urlResp = await fetch(apiUrl(`/api/oauth/${platform}/url${qs}`));
+  const parsedUrl = await safeParseJson<{
     ok?: boolean;
     url?: string;
     configured?: boolean;
     redirectUri?: string;
     error?: string;
-  };
+  }>(urlResp);
+  const urlData = parsedUrl.data;
 
-  if (!urlResp.ok || !urlData.ok || !urlData.url) {
+  if (!urlResp.ok || !urlData?.ok || !urlData.url) {
     throw new Error(
-      urlData.error || `Falta configurar las credenciales de ${platform === 'tiktok' ? 'TikTok' : 'Facebook'} en el servidor.`
+      formatApiErrorMessage(
+        urlResp,
+        parsedUrl,
+        `Falta configurar las credenciales de ${platform === 'tiktok' ? 'TikTok' : 'Facebook'} en el servidor`
+      )
     );
   }
 
@@ -105,19 +111,20 @@ export async function connectSocialPlatform(
         settled = true;
         cleanup();
         try {
-          const sessResp = await fetch('/api/oauth/session', {
+          const sessResp = await fetch(apiUrl('/api/oauth/session'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ handoffCode: data.handoffCode }),
           });
-          const sessData = (await sessResp.json()) as {
+          const parsedSess = await safeParseJson<{
             ok?: boolean;
             sessionToken?: string;
             account?: TikTokAccountInfo | FacebookAccountInfo;
             error?: string;
-          };
-          if (!sessResp.ok || !sessData.ok || !sessData.sessionToken || !sessData.account) {
-            throw new Error(sessData.error || 'No se pudo obtener la sesión conectada.');
+          }>(sessResp);
+          const sessData = parsedSess.data;
+          if (!sessResp.ok || !sessData?.ok || !sessData.sessionToken || !sessData.account) {
+            throw new Error(formatApiErrorMessage(sessResp, parsedSess, 'No se pudo obtener la sesión conectada'));
           }
           socialSessionTokens[platform] = sessData.sessionToken;
           resolve({
@@ -148,7 +155,7 @@ export async function disconnectSocialPlatform(platform: ThirdPartyPlatform): Pr
   const token = socialSessionTokens[platform];
   delete socialSessionTokens[platform];
   if (token) {
-    await fetch('/api/oauth/disconnect', {
+    await fetch(apiUrl('/api/oauth/disconnect'), {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
