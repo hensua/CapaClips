@@ -17,6 +17,8 @@ import {
   Trash2,
   User,
   Users,
+  Volume2,
+  VolumeX,
   Wand2,
   X,
 } from 'lucide-react';
@@ -71,7 +73,10 @@ export interface FramingStudioModalProps {
   downloadProgress?: number;
   onResetAuto?: () => void;
   onSaveOnly?: (layout: DetectedLayoutResult) => void;
-  onConfirmApply: (layout: DetectedLayoutResult) => void;
+  onConfirmApply: (
+    layout: DetectedLayoutResult,
+    trim: { start: number; end: number; duration: number }
+  ) => void;
 }
 
 const BOX_COLORS = ['#F43F5E', '#38BDF8', '#F59E0B', '#A855F7'];
@@ -204,6 +209,10 @@ export const FramingStudioModal: React.FC<FramingStudioModalProps> = ({
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [videoDuration, setVideoDuration] = useState(Math.max(1, duration || 15));
+  const [trimStart, setTrimStart] = useState(0);
+  const [trimEnd, setTrimEnd] = useState(Math.max(2, duration || 15));
+  const [volume, setVolume] = useState(1);
+  const [isMuted, setIsMuted] = useState(false);
   const [videoDims, setVideoDims] = useState({
     w: sourceWidth || 1280,
     h: sourceHeight || 720,
@@ -215,6 +224,14 @@ export const FramingStudioModal: React.FC<FramingStudioModalProps> = ({
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const wmImageRef = useRef<HTMLImageElement | null>(null);
   const pageWmImageRef = useRef<HTMLImageElement | null>(null);
+  const sourceStartOffset =
+    typeof startTimeOffset === 'number' && Number.isFinite(startTimeOffset)
+      ? Math.max(0, startTimeOffset)
+      : 0;
+  const sourceEndOffset =
+    typeof endTimeOffset === 'number' && Number.isFinite(endTimeOffset)
+      ? Math.max(sourceStartOffset + 2, endTimeOffset)
+      : sourceStartOffset + Math.max(2, duration || 15);
   const dragRef = useRef<{
     index: number;
     kind: 'move' | 'nw' | 'ne' | 'sw' | 'se';
@@ -237,12 +254,22 @@ export const FramingStudioModal: React.FC<FramingStudioModalProps> = ({
     setPreviewOrientation(orientation);
     setIsPlaying(false);
     setCurrentTime(0);
-    setVideoDuration(Math.max(1, duration || 15));
+    const initialDuration = Math.max(
+      2,
+      Math.min(duration || 15, sourceEndOffset - sourceStartOffset)
+    );
+    setVideoDuration(initialDuration);
+    setTrimStart(0);
+    setTrimEnd(initialDuration);
     setVideoDims({
       w: sourceWidth || 1280,
       h: sourceHeight || 720,
     });
-  }, [isOpen, initialLayout, orientation, duration, sourceWidth, sourceHeight]);
+  }, [isOpen, initialLayout, orientation, duration, sourceEndOffset, sourceStartOffset, sourceWidth, sourceHeight]);
+
+  useEffect(() => {
+    if (videoRef.current) videoRef.current.volume = volume;
+  }, [volume]);
 
   useEffect(() => {
     if (!activeWatermark?.imageDataUrl) {
@@ -507,13 +534,16 @@ export const FramingStudioModal: React.FC<FramingStudioModalProps> = ({
     ) => {
       if (!wm || !img || !img.complete || img.naturalWidth <= 0) return;
       const safeScale = Math.max(5, Math.min(200, Number(wm.scalePercent) || 70));
+      const rawPosX =
+        typeof wm.posX === 'number' && Number.isFinite(wm.posX) ? wm.posX : 50;
+      const safePosX = Math.max(0, Math.min(100, rawPosX));
       const safePosY = Math.max(0, Math.min(1920, Number.isFinite(wm.posY) ? wm.posY : 1411));
       const wmWidthPct =
         previewOrientation === 'vertical' ? safeScale : (safeScale * 1080) / 1920;
       const boxWPx = (wmWidthPct / 100) * cw;
       const boxHPx = (boxWPx * img.naturalHeight) / Math.max(1, img.naturalWidth);
       const cy = (safePosY / 1920) * ch;
-      const cx = cw / 2;
+      const cx = (safePosX / 100) * cw;
       ctx.save();
       ctx.drawImage(img, cx - boxWPx / 2, cy - boxHPx / 2, boxWPx, boxHPx);
       ctx.restore();
@@ -634,10 +664,43 @@ export const FramingStudioModal: React.FC<FramingStudioModalProps> = ({
     const v = videoRef.current;
     if (!v) return;
     if (v.paused) {
+      if (currentTime >= trimEnd) {
+        v.currentTime = sourceStartOffset + trimStart;
+        setCurrentTime(trimStart);
+      }
       void v.play().catch(() => {});
     } else {
       v.pause();
     }
+  };
+
+  const updateTrimStart = (value: number) => {
+    const next = Math.max(0, Math.min(trimEnd - 2, value));
+    setTrimStart(next);
+    if (currentTime < next) {
+      setCurrentTime(next);
+      if (videoRef.current) videoRef.current.currentTime = sourceStartOffset + next;
+    }
+  };
+
+  const updateTrimEnd = (value: number) => {
+    const next = Math.max(trimStart + 2, Math.min(videoDuration, value));
+    setTrimEnd(next);
+    if (currentTime > next) {
+      videoRef.current?.pause();
+      setCurrentTime(next);
+      if (videoRef.current) videoRef.current.currentTime = sourceStartOffset + next;
+    }
+  };
+
+  const handleTrimApply = () => {
+    const start = Math.max(0, trimStart);
+    const end = Math.min(videoDuration, trimEnd);
+    onConfirmApply(builtLayout, {
+      start,
+      end,
+      duration: Math.max(2, end - start),
+    });
   };
 
   const applyQuickBoxPreset = (
@@ -890,7 +953,7 @@ export const FramingStudioModal: React.FC<FramingStudioModalProps> = ({
                   onStreamFatalError={onStreamFatalError}
                   poster={thumbnailUrl}
                   controls={false}
-                  muted
+                  muted={isMuted}
                   playsInline
                   preload="auto"
                   onLoadedMetadata={(e) => {
@@ -899,16 +962,34 @@ export const FramingStudioModal: React.FC<FramingStudioModalProps> = ({
                       setVideoDims({ w: v.videoWidth, h: v.videoHeight });
                     }
                     if (Number.isFinite(v.duration) && v.duration > 0) {
-                      setVideoDuration(v.duration);
+                      const actualEnd = Math.min(sourceEndOffset, v.duration);
+                      const actualDuration = actualEnd - sourceStartOffset;
+                      if (actualDuration >= 2) {
+                        setVideoDuration(actualDuration);
+                        setTrimEnd((prev) => Math.min(prev, actualDuration));
+                      }
                     }
+                    v.volume = volume;
                     drawOutputPreview();
                   }}
                   onLoadedData={() => drawOutputPreview()}
                   onSeeked={() => drawOutputPreview()}
-                  onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                  onTimeUpdate={(e) => {
+                    const v = e.currentTarget;
+                    const localTime = Math.max(0, v.currentTime - sourceStartOffset);
+                    if (localTime >= trimEnd) {
+                      v.pause();
+                      setCurrentTime(trimEnd);
+                      return;
+                    }
+                    setCurrentTime(localTime);
+                  }}
                   onPlay={() => setIsPlaying(true)}
                   onPause={() => setIsPlaying(false)}
-                  onEnded={() => setIsPlaying(false)}
+                  onEnded={() => {
+                    setIsPlaying(false);
+                    setCurrentTime(trimEnd);
+                  }}
                   className="w-full h-full object-contain pointer-events-none"
                 />
 
@@ -976,24 +1057,92 @@ export const FramingStudioModal: React.FC<FramingStudioModalProps> = ({
               </button>
               <input
                 type="range"
-                min={0}
-                max={Math.max(1, videoDuration)}
+                min={trimStart}
+                max={Math.max(trimStart + 0.1, trimEnd)}
                 step={0.1}
-                value={Math.min(currentTime, videoDuration)}
+                value={Math.max(trimStart, Math.min(currentTime, trimEnd))}
                 disabled={loading || Boolean(error) || !mediaUrl}
                 onChange={(e) => {
                   const nextT = Number(e.target.value);
                   setCurrentTime(nextT);
                   if (videoRef.current) {
-                    videoRef.current.currentTime = nextT;
+                    videoRef.current.currentTime = sourceStartOffset + nextT;
                   }
                 }}
                 aria-label="Posición del video"
                 className="flex-1 accent-[#E11D48] cursor-pointer"
               />
               <span className="text-[11px] font-mono-tabular text-slate-300 shrink-0">
-                {formatSec(currentTime)} / {formatSec(videoDuration)}
+                {formatSec(Math.max(trimStart, Math.min(currentTime, trimEnd)))} / {formatSec(trimEnd)}
               </span>
+              <button
+                type="button"
+                onClick={() => setIsMuted((prev) => !prev)}
+                className="w-8 h-8 rounded-lg bg-[#1A2130] hover:bg-[#232D42] text-white flex items-center justify-center shrink-0"
+                aria-label={isMuted ? 'Activar audio' : 'Silenciar audio'}
+              >
+                {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={isMuted ? 0 : volume}
+                onChange={(e) => {
+                  const nextVolume = Number(e.target.value);
+                  setVolume(nextVolume);
+                  setIsMuted(nextVolume === 0);
+                }}
+                aria-label="Volumen del audio"
+                className="w-16 accent-[#E11D48] cursor-pointer"
+              />
+            </div>
+
+            {/* Clip trim range */}
+            <div className="px-3 py-2.5 rounded-xl bg-[#0C0F16] border border-[#1E2534] space-y-2">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="font-semibold text-slate-200">Duración del clip</span>
+                <span className="font-mono-tabular text-emerald-300">
+                  {formatSec(trimEnd - trimStart)}
+                </span>
+              </div>
+              <div className="grid grid-cols-[auto_1fr_auto] items-center gap-x-3 gap-y-1.5">
+                <label htmlFor="framing-trim-start" className="text-[10px] text-slate-400">
+                  Inicio
+                </label>
+                <input
+                  id="framing-trim-start"
+                  type="range"
+                  min={0}
+                  max={Math.max(0, trimEnd - 2)}
+                  step={0.1}
+                  value={trimStart}
+                  disabled={loading || Boolean(error) || !mediaUrl}
+                  onChange={(e) => updateTrimStart(Number(e.target.value))}
+                  className="w-full accent-emerald-400 cursor-pointer"
+                />
+                <span className="w-10 text-right font-mono-tabular text-slate-300">
+                  {formatSec(trimStart)}
+                </span>
+                <label htmlFor="framing-trim-end" className="text-[10px] text-slate-400">
+                  Final
+                </label>
+                <input
+                  id="framing-trim-end"
+                  type="range"
+                  min={Math.min(videoDuration, trimStart + 2)}
+                  max={videoDuration}
+                  step={0.1}
+                  value={trimEnd}
+                  disabled={loading || Boolean(error) || !mediaUrl}
+                  onChange={(e) => updateTrimEnd(Number(e.target.value))}
+                  className="w-full accent-emerald-400 cursor-pointer"
+                />
+                <span className="w-10 text-right font-mono-tabular text-slate-300">
+                  {formatSec(trimEnd)}
+                </span>
+              </div>
             </div>
 
             {/* Active Box Selector & Quick Presets */}
@@ -1297,7 +1446,7 @@ export const FramingStudioModal: React.FC<FramingStudioModalProps> = ({
             <button
               type="button"
               disabled={loading || Boolean(error)}
-              onClick={() => onConfirmApply(builtLayout)}
+              onClick={handleTrimApply}
               className="min-h-[36px] flex-1 sm:flex-initial justify-center px-4 py-1.5 rounded-xl bg-[#E11D48] hover:bg-[#F43F5E] text-xs font-semibold text-white flex items-center gap-1.5 transition-colors disabled:opacity-50"
             >
               <Wand2 className="w-3.5 h-3.5" />

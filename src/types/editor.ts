@@ -253,6 +253,7 @@ export interface CreatorWatermark {
   naturalWidth?: number;
   naturalHeight?: number;
   scalePercent: number;
+  posX?: number;
   posY: number;
   createdAt: number;
 }

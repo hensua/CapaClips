@@ -7,7 +7,7 @@ import {
   EditorLayer,
   TempMediaItem,
 } from '../types/editor';
-import { apiUrl, safeParseJson } from './api';
+import { apiFetch, safeParseJson } from './api';
 
 export function getDualCamPresetBoxes(mode: DualCamSplitMode = 'side-by-side'): {
   primary: { left: number; top: number; width: number; height: number };
@@ -450,7 +450,7 @@ export async function detectOptimalClipLayout(
 
     if (useServerVision && framesBase64.length > 0) {
       try {
-        const resp = await fetch(apiUrl('/api/detect-layout'), {
+        const resp = await apiFetch('/api/detect-layout', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ framesBase64 }),
@@ -511,7 +511,7 @@ export async function detectLayoutFromServerClip(
   useServerVision: boolean
 ): Promise<DetectedLayoutResult> {
   try {
-    const kfResp = await fetch(apiUrl(`/api/clip-keyframes/${encodeURIComponent(serverClipId)}`));
+    const kfResp = await apiFetch(`/api/clip-keyframes/${encodeURIComponent(serverClipId)}`);
     if (!kfResp.ok) {
       throw new Error('No se pudieron obtener fotogramas');
     }
@@ -528,7 +528,7 @@ export async function detectLayoutFromServerClip(
 
     if (useServerVision && framesBase64.length > 0) {
       try {
-        const resp = await fetch(apiUrl('/api/detect-layout'), {
+        const resp = await apiFetch('/api/detect-layout', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ framesBase64 }),
@@ -961,7 +961,7 @@ export async function analyzeClipTitleAndReason(params: {
     params.selectionReason || 'Momento destacado detectado automáticamente';
 
   try {
-    const resp = await fetch(apiUrl('/api/analyze-clip-title'), {
+    const resp = await apiFetch('/api/analyze-clip-title', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

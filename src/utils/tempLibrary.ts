@@ -6,7 +6,7 @@ import {
   MediaKind,
   TempMediaItem,
 } from '../types/editor';
-import { apiUrl, formatApiErrorMessage, safeParseJson } from './api';
+import { apiFetch, formatApiErrorMessage, safeParseJson } from './api';
 
 const DB_NAME = 'capaclip_temp_library_v1';
 const DB_VERSION = 1;
@@ -469,7 +469,7 @@ export async function transcodeMediaOnServer(
     const uploadId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     for (let offset = 0; offset < blob.size; offset += CHUNK_SIZE) {
       const slice = blob.slice(offset, offset + CHUNK_SIZE);
-      const chunkRes = await fetch(apiUrl('/api/convert-media-chunk'), {
+      const chunkRes = await apiFetch('/api/convert-media-chunk', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/octet-stream',
@@ -482,7 +482,7 @@ export async function transcodeMediaOnServer(
         throw new Error('Error al subir el video por partes para conversión.');
       }
     }
-    res = await fetch(apiUrl('/api/convert-media'), {
+    res = await apiFetch('/api/convert-media', {
       method: 'POST',
       headers: {
         'X-Upload-Id': uploadId,
@@ -491,7 +491,7 @@ export async function transcodeMediaOnServer(
       },
     });
   } else {
-    res = await fetch(apiUrl('/api/convert-media'), {
+    res = await apiFetch('/api/convert-media', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/octet-stream',

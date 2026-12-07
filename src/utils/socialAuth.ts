@@ -1,5 +1,5 @@
 import { FacebookAccountInfo, TikTokAccountInfo } from '../types/editor';
-import { apiUrl, formatApiErrorMessage, safeParseJson } from './api';
+import { apiFetch, formatApiErrorMessage, safeParseJson } from './api';
 
 export type ThirdPartyPlatform = 'tiktok' | 'facebook';
 
@@ -45,7 +45,7 @@ export async function connectSocialPlatform(
   account: TikTokAccountInfo | FacebookAccountInfo;
 }> {
   const qs = options?.reauth ? '?reauth=1' : '';
-  const urlResp = await fetch(apiUrl(`/api/oauth/${platform}/url${qs}`));
+  const urlResp = await apiFetch(`/api/oauth/${platform}/url${qs}`);
   const parsedUrl = await safeParseJson<{
     ok?: boolean;
     url?: string;
@@ -111,7 +111,7 @@ export async function connectSocialPlatform(
         settled = true;
         cleanup();
         try {
-          const sessResp = await fetch(apiUrl('/api/oauth/session'), {
+          const sessResp = await apiFetch('/api/oauth/session', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ handoffCode: data.handoffCode }),
@@ -155,7 +155,7 @@ export async function disconnectSocialPlatform(platform: ThirdPartyPlatform): Pr
   const token = socialSessionTokens[platform];
   delete socialSessionTokens[platform];
   if (token) {
-    await fetch(apiUrl('/api/oauth/disconnect'), {
+    await apiFetch('/api/oauth/disconnect', {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,

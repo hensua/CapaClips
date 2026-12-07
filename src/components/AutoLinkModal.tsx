@@ -16,7 +16,7 @@ import {
   ClipCandidate,
   ResolveLinkResult,
 } from '../types/editor';
-import { apiUrl, formatApiErrorMessage, safeParseJson } from '../utils/api';
+import { apiFetch, formatApiErrorMessage, safeParseJson } from '../utils/api';
 
 interface AutoLinkModalProps {
   open: boolean;
@@ -96,7 +96,7 @@ export const AutoLinkModal: React.FC<AutoLinkModalProps> = ({
     setCandidates([]);
 
     try {
-      const resp = await fetch(apiUrl('/api/resolve-link'), {
+      const resp = await apiFetch('/api/resolve-link', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -140,7 +140,7 @@ export const AutoLinkModal: React.FC<AutoLinkModalProps> = ({
     setIsScanning(true);
     setError(null);
     try {
-      const resp = await fetch(apiUrl('/api/scan-highlights'), {
+      const resp = await apiFetch('/api/scan-highlights', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

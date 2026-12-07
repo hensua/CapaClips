@@ -726,6 +726,7 @@ export interface StoredWatermarkDoc {
   naturalWidth?: number;
   naturalHeight?: number;
   scalePercent: number;
+  posX?: number;
   posY: number;
   clientCreatedAt: number;
 }
@@ -752,6 +753,8 @@ export async function upsertUserWatermark(
   }
 
   const safeScale = Math.max(5, Math.min(200, Number(wm.scalePercent) || 70));
+  const rawPosX = typeof wm.posX === 'number' && Number.isFinite(wm.posX) ? wm.posX : 50;
+  const safePosX = Math.max(0, Math.min(100, rawPosX));
   const safePosY = Math.max(0, Math.min(1920, Number.isFinite(wm.posY) ? wm.posY : 1411));
   const payload: Record<string, unknown> = {
     id: wmId,
@@ -761,6 +764,7 @@ export async function upsertUserWatermark(
     isActive: wm.isActive !== false,
     imageDataUrl: cleanDataUrl,
     scalePercent: Number(safeScale.toFixed(2)),
+    posX: Number(safePosX.toFixed(2)),
     posY: Number(safePosY.toFixed(1)),
     clientCreatedAt: Number.isFinite(wm.createdAt) ? wm.createdAt : Date.now(),
     updatedAt: serverTimestamp(),
@@ -794,6 +798,7 @@ export async function upsertUserWatermark(
         isActive: payload.isActive,
         imageDataUrl: payload.imageDataUrl,
         scalePercent: payload.scalePercent,
+        posX: payload.posX,
         posY: payload.posY,
         updatedAt: serverTimestamp(),
       };

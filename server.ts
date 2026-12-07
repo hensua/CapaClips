@@ -11,9 +11,16 @@ import { Readable } from 'stream';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { getApps as getFirebaseAdminApps, initializeApp as initializeFirebaseAdminApp } from 'firebase-admin/app';
+import { getAuth as getFirebaseAdminAuth } from 'firebase-admin/auth';
+import firebaseConfig from './firebase-applet-config.json';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const firebaseAdminApp =
+  getFirebaseAdminApps().find((app) => app.name === 'capaclip-api-auth') ||
+  initializeFirebaseAdminApp({ projectId: firebaseConfig.projectId }, 'capaclip-api-auth');
+const firebaseAdminAuth = getFirebaseAdminAuth(firebaseAdminApp);
 
 const portArgIdx = process.argv.indexOf('--port');
 const cliPort = portArgIdx >= 0 ? Number(process.argv[portArgIdx + 1]) : 0;
@@ -96,7 +103,19 @@ function buildSubtitleCues(rawText: string, totalDuration: number): ParsedCue[] 
   });
 }
 
-const YT_DLP_PATH = path.join(os.tmpdir(), 'capaclip-yt-dlp');
+function getYtDlpReleaseAsset(): string {
+  if (process.platform === 'win32') return 'yt-dlp.exe';
+  if (process.platform === 'darwin') return 'yt-dlp_macos';
+  if (process.platform === 'linux') {
+    if (process.arch === 'x64') return 'yt-dlp_linux';
+    if (process.arch === 'arm64') return 'yt-dlp_linux_aarch64';
+  }
+  throw new Error(`yt-dlp no está disponible para esta plataforma (${process.platform}/${process.arch}).`);
+}
+
+const YT_DLP_ASSET = getYtDlpReleaseAsset();
+const configuredYtDlpPath = process.env.YT_DLP_PATH?.trim();
+const YT_DLP_PATH = configuredYtDlpPath || path.join(os.tmpdir(), `capaclip-${YT_DLP_ASSET}`);
 let ytDlpInstallPromise: Promise<string> | null = null;
 
 function runExec(
@@ -131,7 +150,17 @@ function runExec(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ code: 1, stdout, stderr: err.message });
+      const missingFfmpeg =
+        'code' in err &&
+        err.code === 'ENOENT' &&
+        path.basename(bin).toLowerCase() === 'ffmpeg';
+      resolve({
+        code: 1,
+        stdout,
+        stderr: missingFfmpeg
+          ? 'No se encontró FFmpeg. Instálalo y agrega ffmpeg al PATH para procesar clips.'
+          : err.message,
+      });
     });
     proc.on('close', (code) => {
       if (settled) return;
@@ -144,15 +173,20 @@ function runExec(
 
 async function ensureYtDlp(): Promise<string> {
   try {
-    await fs.promises.access(YT_DLP_PATH, fs.constants.X_OK);
+    await fs.promises.access(
+      YT_DLP_PATH,
+      process.platform === 'win32' ? fs.constants.F_OK : fs.constants.X_OK
+    );
     return YT_DLP_PATH;
   } catch {
-    // Download if missing
+    if (configuredYtDlpPath) {
+      throw new Error(`No se encontró yt-dlp en la ruta empaquetada: ${configuredYtDlpPath}`);
+    }
   }
   if (!ytDlpInstallPromise) {
     ytDlpInstallPromise = (async () => {
       const resp = await fetch(
-        'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux'
+        `https://github.com/yt-dlp/yt-dlp/releases/latest/download/${YT_DLP_ASSET}`
       );
       if (!resp.ok) {
         throw new Error(`No se pudo descargar yt-dlp (${resp.status}).`);
@@ -160,7 +194,9 @@ async function ensureYtDlp(): Promise<string> {
       const buf = Buffer.from(await resp.arrayBuffer());
       const tmpPath = `${YT_DLP_PATH}.${Date.now()}.tmp`;
       await fs.promises.writeFile(tmpPath, buf);
-      await fs.promises.chmod(tmpPath, 0o755);
+      if (process.platform !== 'win32') {
+        await fs.promises.chmod(tmpPath, 0o755);
+      }
       await fs.promises.rename(tmpPath, YT_DLP_PATH);
       return YT_DLP_PATH;
     })().finally(() => {
@@ -901,6 +937,11 @@ async function scanYouTubeLiveChatPeaks(params: {
 
 async function createServer() {
   const app = express();
+  const ffmpegProbe = await runExec('ffmpeg', ['-version'], 5_000);
+  const ffmpegAvailable = ffmpegProbe.code === 0;
+  if (!ffmpegAvailable) {
+    console.error('FFmpeg is unavailable; clip extraction and rendering are disabled.');
+  }
 
   // Allow optional static hosting (e.g. GitHub Pages + VITE_API_BASE_URL) to talk to the API server
   app.use('/api', (req, res, next) => {
@@ -908,13 +949,45 @@ async function createServer() {
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type,Authorization,Range,X-Server-Clip-Id,X-Render-Spec-Id,X-Render-Spec,X-Return-Meta,X-Upload-Id,X-File-Name,X-Media-Kind'
+      'Content-Type,Authorization,X-Firebase-ID-Token,Range,X-Server-Clip-Id,X-Render-Spec-Id,X-Render-Spec,X-Return-Meta,X-Upload-Id,X-File-Name,X-Media-Kind'
     );
     res.setHeader('Access-Control-Expose-Headers', 'Content-Range,Content-Length,Accept-Ranges,X-Server-Clip-Id');
     if (req.method === 'OPTIONS') {
       return res.status(204).end();
     }
     return next();
+  });
+
+  app.use('/api', async (req, res, next) => {
+    const publicPath =
+      req.path === '/health' ||
+      req.path === '/capabilities' ||
+      (req.method === 'GET' &&
+        (/^\/media\/[a-zA-Z0-9_-]+$/.test(req.path) || req.path === '/kick/clip-stream'));
+    if (publicPath || req.method === 'OPTIONS') return next();
+
+    const token = String(req.headers['x-firebase-id-token'] || '').trim();
+    if (!token) {
+      return res.status(401).json({ error: 'Inicia sesión con Google para usar el servidor de clips.' });
+    }
+
+    try {
+      await firebaseAdminAuth.verifyIdToken(token);
+      return next();
+    } catch (error) {
+      const code =
+        typeof error === 'object' &&
+        error !== null &&
+        'code' in error &&
+        typeof error.code === 'string'
+          ? error.code
+          : '';
+      if (code.startsWith('auth/')) {
+        return res.status(401).json({ error: 'La sesión de Firebase expiró o no es válida. Inicia sesión de nuevo.' });
+      }
+      console.error('Firebase API token verification failed:', error);
+      return res.status(503).json({ error: 'No se pudo validar la sesión con Firebase.' });
+    }
   });
 
   app.use(express.json({ limit: '35mb' }));
@@ -3112,6 +3185,12 @@ async function createServer() {
     };
 
     try {
+      if (!ffmpegAvailable) {
+        return res.status(503).json({
+          error: 'FFmpeg no está instalado o no está en PATH. Instálalo, reinicia la terminal y vuelve a ejecutar npm run dev.',
+        });
+      }
+
       const body = req.body as {
         candidate?: {
           streamUrl?: string;
@@ -6197,7 +6276,7 @@ async function createServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`CapaClip server running on http://0.0.0.0:${PORT}`);
+    console.log(`CapaClip server running at http://localhost:${PORT} (listening on 0.0.0.0:${PORT})`);
   });
 }
 

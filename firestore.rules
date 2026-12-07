@@ -316,6 +316,7 @@ service cloud.firestore {
           'naturalWidth',
           'naturalHeight',
           'scalePercent',
+          'posX',
           'posY',
           'clientCreatedAt',
           'createdAt',
@@ -336,6 +337,7 @@ service cloud.firestore {
         && (!('naturalWidth' in data) || (data.naturalWidth is number && data.naturalWidth >= 1 && data.naturalWidth <= 4096))
         && (!('naturalHeight' in data) || (data.naturalHeight is number && data.naturalHeight >= 1 && data.naturalHeight <= 4096))
         && data.scalePercent is number && data.scalePercent >= 5 && data.scalePercent <= 200
+        && (!('posX' in data) || (data.posX is number && data.posX >= 0 && data.posX <= 100))
         && data.posY is number && data.posY >= 0 && data.posY <= 1920
         && data.clientCreatedAt is number
         && data.createdAt is timestamp
@@ -489,6 +491,7 @@ service cloud.firestore {
             'naturalWidth',
             'naturalHeight',
             'scalePercent',
+            'posX',
             'posY',
             'updatedAt'
           ]);

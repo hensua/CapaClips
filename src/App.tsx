@@ -124,6 +124,7 @@ import {
 } from './utils/youtubeAuth';
 import { ENABLE_TIKTOK_AND_FACEBOOK } from './utils/featureFlags';
 import {
+  apiFetch,
   apiUrl,
   formatApiErrorMessage,
   isStaticOnlyHost,
@@ -182,7 +183,8 @@ function formatRelativeClipDate(iso?: string): string {
   return new Date(ts).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' });
 }
 
-const SESSIONS_STORAGE_KEY = 'capaclip.sessions.v1';
+const ACCOUNT_SESSIONS_STORAGE_KEY = 'capaclip.sessions.v2';
+const COMMUNITY_CLIP_STATUS_STORAGE_KEY = 'capaclip.community_clip_status.v1';
 const PREFS_STORAGE_KEY = 'capaclip.prefs.v1';
 const SOCIAL_META_STORAGE_KEY = 'capaclip.social_meta.v1';
 const WATERMARKS_STORAGE_KEY = 'capaclip.watermarks.v1';
@@ -190,6 +192,7 @@ const SELECTED_WATERMARK_STORAGE_KEY = 'capaclip.selected_watermark.v1';
 
 const DEFAULT_CUSTOM_HASHTAGS = '#Shorts #Clips';
 const DEFAULT_WATERMARK_SCALE_PERCENT = 70;
+const DEFAULT_WATERMARK_POS_X = 50;
 const DEFAULT_WATERMARK_POS_Y = 1411;
 const PAGE_WATERMARK_ID = 'page-watermark';
 const DEFAULT_PAGE_WATERMARK_NAME = 'Mi página de clips';
@@ -199,6 +202,42 @@ interface SavedSocialMetaStore {
   tiktok?: TikTokAccountInfo | null;
   facebook?: SavedFacebookMeta | null;
   selectedFbPageId?: string;
+}
+
+interface CommunityClipLocalStatus {
+  viewedIds: Set<string>;
+  dismissedIds: Set<string>;
+}
+
+function getCommunityClipStatusStorageKey(uid: string | null): string {
+  return uid
+    ? `${COMMUNITY_CLIP_STATUS_STORAGE_KEY}.${encodeURIComponent(uid)}`
+    : `${COMMUNITY_CLIP_STATUS_STORAGE_KEY}.guest`;
+}
+
+function loadCommunityClipStatus(uid: string | null): CommunityClipLocalStatus {
+  try {
+    const raw = window.localStorage.getItem(getCommunityClipStatusStorageKey(uid));
+    if (!raw) return { viewedIds: new Set(), dismissedIds: new Set() };
+    const parsed = JSON.parse(raw) as {
+      viewedIds?: unknown;
+      dismissedIds?: unknown;
+    };
+    return {
+      viewedIds: new Set(
+        Array.isArray(parsed.viewedIds)
+          ? parsed.viewedIds.filter((id): id is string => typeof id === 'string')
+          : []
+      ),
+      dismissedIds: new Set(
+        Array.isArray(parsed.dismissedIds)
+          ? parsed.dismissedIds.filter((id): id is string => typeof id === 'string')
+          : []
+      ),
+    };
+  } catch {
+    return { viewedIds: new Set(), dismissedIds: new Set() };
+  }
 }
 
 function loadSavedSocialMeta(): SavedSocialMetaStore {
@@ -246,6 +285,10 @@ function loadSavedWatermarks(): CreatorWatermark[] {
             typeof w.scalePercent === 'number' && Number.isFinite(w.scalePercent)
               ? w.scalePercent
               : DEFAULT_WATERMARK_SCALE_PERCENT,
+          posX:
+            typeof w.posX === 'number' && Number.isFinite(w.posX)
+              ? Math.max(0, Math.min(100, w.posX))
+              : DEFAULT_WATERMARK_POS_X,
           posY:
             typeof w.posY === 'number' && Number.isFinite(w.posY)
               ? w.posY
@@ -322,6 +365,11 @@ function buildWatermarkLayer(
     5,
     Math.min(200, Number(wm.scalePercent) || DEFAULT_WATERMARK_SCALE_PERCENT)
   );
+  const rawPosX =
+    typeof wm.posX === 'number' && Number.isFinite(wm.posX)
+      ? wm.posX
+      : DEFAULT_WATERMARK_POS_X;
+  const safePosX = Math.max(0, Math.min(100, rawPosX));
   const safePosY = Math.max(
     0,
     Math.min(1920, Number.isFinite(wm.posY) ? wm.posY : DEFAULT_WATERMARK_POS_Y)
@@ -354,7 +402,7 @@ function buildWatermarkLayer(
     startTime: 0,
     duration: Math.max(2, duration || 15),
     trimStart: 0,
-    x: 50,
+    x: safePosX,
     y: yPct,
     width: widthPct,
     height: heightPct,
@@ -479,6 +527,50 @@ function attachSubtitleCuesToLayers(
   }
 }
 
+function trimLayersToRange(
+  layers: EditorLayer[],
+  start: number,
+  duration: number
+): EditorLayer[] {
+  const end = start + duration;
+  return layers.flatMap((layer) => {
+    const overlapStart = Math.max(start, layer.startTime);
+    const overlapEnd = Math.min(end, layer.startTime + layer.duration);
+    if (overlapEnd <= overlapStart) return [];
+
+    const subtitleCues = layer.subtitleCues
+      ?.map((cue) => ({
+        ...cue,
+        start: Math.max(0, cue.start - start),
+        end: Math.min(duration, cue.end - start),
+      }))
+      .filter((cue) => cue.end > cue.start);
+
+    return [{
+      ...layer,
+      startTime: overlapStart - start,
+      duration: overlapEnd - overlapStart,
+      trimStart: (layer.trimStart || 0) + overlapStart - layer.startTime,
+      ...(subtitleCues ? { subtitleCues } : {}),
+    }];
+  });
+}
+
+function trimSubtitleCues(
+  cues: SubtitleCue[] | undefined,
+  start: number,
+  duration: number
+): SubtitleCue[] | undefined {
+  if (!cues) return undefined;
+  return cues
+    .map((cue) => ({
+      ...cue,
+      start: Math.max(0, cue.start - start),
+      end: Math.min(duration, cue.end - start),
+    }))
+    .filter((cue) => cue.end > cue.start);
+}
+
 function normalizeHashtagsList(raw: string): string[] {
   const tokens = raw
     .split(/[\s,;]+/)
@@ -597,9 +689,15 @@ function sanitizeSessionsForStorage(list: GeneratedClipSession[]): GeneratedClip
   }));
 }
 
-function loadSavedSessions(): GeneratedClipSession[] {
+function getSessionsStorageKey(uid: string | null): string {
+  return uid
+    ? `${ACCOUNT_SESSIONS_STORAGE_KEY}.${encodeURIComponent(uid)}`
+    : `${ACCOUNT_SESSIONS_STORAGE_KEY}.guest`;
+}
+
+function loadSavedSessions(uid: string | null): GeneratedClipSession[] {
   try {
-    const raw = window.localStorage.getItem(SESSIONS_STORAGE_KEY);
+    const raw = window.localStorage.getItem(getSessionsStorageKey(uid));
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -796,6 +894,12 @@ export default function App() {
   const [communityClips, setCommunityClips] = useState<ClipCandidate[]>([]);
   const [communityNextCursor, setCommunityNextCursor] = useState<string | null>(null);
   const [selectedCommunityIds, setSelectedCommunityIds] = useState<Set<string>>(() => new Set());
+  const [viewedCommunityClipIds, setViewedCommunityClipIds] = useState<Set<string>>(() => new Set());
+  const [dismissedCommunityClipIds, setDismissedCommunityClipIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [showDismissedCommunityClips, setShowDismissedCommunityClips] = useState(false);
+  const communityClipStatusUidRef = useRef<string | null>(null);
 
   // Firebase Auth & Cloud Profile state
   const [initialSocialMeta] = useState<SavedSocialMetaStore>(() => loadSavedSocialMeta());
@@ -849,7 +953,7 @@ export default function App() {
   >(null);
   const [downloadingCandidateId, setDownloadingCandidateId] = useState<string | null>(null);
   const [candidateDownloadProgress, setCandidateDownloadProgress] = useState<number>(0);
-  const [sessions, setSessions] = useState<GeneratedClipSession[]>(() => loadSavedSessions());
+  const [sessions, setSessions] = useState<GeneratedClipSession[]>(() => loadSavedSessions(null));
   const [freshSessionIds, setFreshSessionIds] = useState<Set<string>>(() => new Set());
   const [downloadingMap, setDownloadingMap] = useState<Record<string, number>>({});
   const [editingTitleId, setEditingTitleId] = useState<string | null>(null);
@@ -880,6 +984,9 @@ export default function App() {
   const [editWmCreatorNameInput, setEditWmCreatorNameInput] = useState('');
   const [editWmScaleInput, setEditWmScaleInput] = useState(
     String(DEFAULT_WATERMARK_SCALE_PERCENT)
+  );
+  const [editWmPosXInput, setEditWmPosXInput] = useState(
+    String(DEFAULT_WATERMARK_POS_X).replace('.', ',')
   );
   const [editWmPosYInput, setEditWmPosYInput] = useState('1411,0');
   const [editWmSaving, setEditWmSaving] = useState(false);
@@ -948,6 +1055,7 @@ export default function App() {
   // Store temporary media items and active render controllers
   const mediaRegistryRef = useRef<Map<string, TempMediaItem>>(new Map());
   const sessionsRef = useRef<GeneratedClipSession[]>(sessions);
+  const sessionsStorageUidRef = useRef<string | null>(null);
   sessionsRef.current = sessions;
   const orientationRef = useRef<AspectOrientation>(orientation);
   orientationRef.current = orientation;
@@ -1104,7 +1212,7 @@ export default function App() {
     );
     if (candidates.length === 0) return;
     try {
-      const checkResp = await fetch(apiUrl('/api/watermarks/check'), {
+      const checkResp = await apiFetch('/api/watermarks/check', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids: candidates.map((w) => w.id) }),
@@ -1119,7 +1227,7 @@ export default function App() {
           cachedServerWatermarkIdsRef.current.add(w.id);
           continue;
         }
-        const saveResp = await fetch(apiUrl('/api/watermarks/save'), {
+        const saveResp = await apiFetch('/api/watermarks/save', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ id: w.id, imageDataUrl: w.imageDataUrl }),
@@ -1233,7 +1341,7 @@ export default function App() {
     setLoadingStorageStats(true);
     try {
       const [resp] = await Promise.all([
-        fetch(apiUrl('/api/storage-stats'), { cache: 'no-store' }),
+        apiFetch('/api/storage-stats', { cache: 'no-store' }),
         refreshVaultStats(),
       ]);
       if (!resp.ok) return;
@@ -1278,7 +1386,7 @@ export default function App() {
       let serverAvailabilityKnown = false;
       if (clipIdsToCheck.length > 0) {
         try {
-          const resp = await fetch(apiUrl('/api/media-availability'), {
+          const resp = await apiFetch('/api/media-availability', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ clipIds: clipIdsToCheck }),
@@ -1774,13 +1882,18 @@ export default function App() {
 
   // Persist generated clip sessions to LocalStorage
   useEffect(() => {
+    if (authLoading) return;
+    const uid = authUser?.uid || null;
+    if (sessionsStorageUidRef.current !== uid) return;
+
     try {
       const sanitized = sanitizeSessionsForStorage(sessions);
-      window.localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify(sanitized));
-    } catch {
-      // ignore quota/private mode errors
+      window.localStorage.setItem(getSessionsStorageKey(uid), JSON.stringify(sanitized));
+    } catch (error) {
+      console.error('No se pudieron guardar las sesiones de clips en Local Storage.', error);
+      setErrorMsg('No hay espacio disponible para guardar los clips en este navegador.');
     }
-  }, [sessions]);
+  }, [authLoading, authUser?.uid, sessions]);
 
   // Persist non-sensitive social channel metadata locally so already-placed networks survive reloads & get saved on sign-in
   useEffect(() => {
@@ -1818,6 +1931,24 @@ export default function App() {
     }
   }, [selectedWatermarkId]);
 
+  useEffect(() => {
+    if (authLoading) return;
+    const uid = authUser?.uid ?? null;
+    if (communityClipStatusUidRef.current !== uid) return;
+
+    try {
+      window.localStorage.setItem(
+        getCommunityClipStatusStorageKey(uid),
+        JSON.stringify({
+          viewedIds: [...viewedCommunityClipIds],
+          dismissedIds: [...dismissedCommunityClipIds],
+        })
+      );
+    } catch (err) {
+      console.error('No se pudo guardar el estado local de los clips de Kick.', err);
+    }
+  }, [authLoading, authUser?.uid, viewedCommunityClipIds, dismissedCommunityClipIds]);
+
   // Subscribe to Firebase Auth & sync Firestore profile + clips + creator watermarks
   useEffect(() => {
     let mounted = true;
@@ -1838,6 +1969,15 @@ export default function App() {
       }
 
       if (!user || !user.emailVerified) {
+        const guestSessions = loadSavedSessions(null);
+        const guestCommunityStatus = loadCommunityClipStatus(null);
+        communityClipStatusUidRef.current = null;
+        setViewedCommunityClipIds(guestCommunityStatus.viewedIds);
+        setDismissedCommunityClipIds(guestCommunityStatus.dismissedIds);
+        setShowDismissedCommunityClips(false);
+        sessionsStorageUidRef.current = null;
+        sessionsRef.current = guestSessions;
+        setSessions(guestSessions);
         const wasSignedIn = Boolean(authUserRef.current);
         previousUidRef.current = null;
         autoLoadedCommunityRef.current = null;
@@ -1860,9 +2000,17 @@ export default function App() {
       const prevUid = previousUidRef.current;
       const switchedAccount = Boolean(prevUid && prevUid !== user.uid);
       previousUidRef.current = user.uid;
+      const communityStatus = loadCommunityClipStatus(user.uid);
+      communityClipStatusUidRef.current = user.uid;
+      setViewedCommunityClipIds(communityStatus.viewedIds);
+      setDismissedCommunityClipIds(communityStatus.dismissedIds);
+      setShowDismissedCommunityClips(false);
+      const accountSessions = loadSavedSessions(user.uid);
+      sessionsStorageUidRef.current = user.uid;
+      sessionsRef.current = accountSessions;
+      setSessions(accountSessions);
 
       if (switchedAccount) {
-        setSessions([]);
         setWatermarks([]);
         setSelectedWatermarkId('');
         setFreshSessionIds(new Set());
@@ -1889,7 +2037,7 @@ export default function App() {
       setAuthLoading(false);
       setProfileSyncStatus('syncing');
 
-      const preLoginLocalSessions = switchedAccount ? [] : [...sessionsRef.current];
+      const preLoginLocalSessions = accountSessions;
       const preLoginLocalWatermarks = switchedAccount ? [] : [...watermarksRef.current];
 
       void (async () => {
@@ -2119,6 +2267,7 @@ export default function App() {
                     naturalWidth: d.naturalWidth,
                     naturalHeight: d.naturalHeight,
                     scalePercent: d.scalePercent ?? DEFAULT_WATERMARK_SCALE_PERCENT,
+                    posX: d.posX ?? DEFAULT_WATERMARK_POS_X,
                     posY: d.posY ?? DEFAULT_WATERMARK_POS_Y,
                     kind: isPage ? 'page' : 'creator',
                     isActive: d.isActive !== false,
@@ -2687,7 +2836,7 @@ export default function App() {
     if (withSubtitles && geminiConfigured) {
       onProgress?.(`Generando subtítulos...`);
       try {
-        const audioResp = await fetch(apiUrl(`/api/clip-audio/${encodeURIComponent(serverClipId)}`));
+        const audioResp = await apiFetch(`/api/clip-audio/${encodeURIComponent(serverClipId)}`);
         if (audioResp.ok) {
           const audioBlob = await audioResp.blob();
           const { cues } = await generateSubtitlesFromBlob(audioBlob, safeDur);
@@ -2977,7 +3126,7 @@ export default function App() {
     const cached = preparedCandidateCacheRef.current.get(cacheKey);
     if (cached) {
       try {
-        const avResp = await fetch(apiUrl('/api/media-availability'), {
+        const avResp = await apiFetch('/api/media-availability', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ clipIds: [cached.serverClipId] }),
@@ -2997,7 +3146,7 @@ export default function App() {
     let lastErr: Error | null = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const resp = await fetch(apiUrl('/api/extract-clip'), {
+        const resp = await apiFetch('/api/extract-clip', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -3099,10 +3248,48 @@ export default function App() {
     }
   };
 
+  const markCommunityClipViewed = (clipId: string) => {
+    setViewedCommunityClipIds((prev) => (prev.has(clipId) ? prev : new Set(prev).add(clipId)));
+  };
+
+  const markCommunityClipDismissed = (clipId: string) => {
+    markCommunityClipViewed(clipId);
+    setDismissedCommunityClipIds((prev) => (prev.has(clipId) ? prev : new Set(prev).add(clipId)));
+    setSelectedCommunityIds((prev) => {
+      if (!prev.has(clipId)) return prev;
+      const next = new Set(prev);
+      next.delete(clipId);
+      return next;
+    });
+  };
+
+  const restoreCommunityClip = (clipId: string) => {
+    setDismissedCommunityClipIds((prev) => {
+      if (!prev.has(clipId)) return prev;
+      const next = new Set(prev);
+      next.delete(clipId);
+      return next;
+    });
+  };
+
+  const activeCommunityClips = communityClips.filter(
+    (clip) => !dismissedCommunityClipIds.has(clip.id)
+  );
+  const displayedCommunityClips = showDismissedCommunityClips
+    ? communityClips
+    : activeCommunityClips;
+  const dismissedCommunityClipCount = communityClips.filter((clip) =>
+    dismissedCommunityClipIds.has(clip.id)
+  ).length;
+  const viewedCommunityClipCount = communityClips.filter((clip) =>
+    viewedCommunityClipIds.has(clip.id)
+  ).length;
+
   const handlePreviewCandidate = async (
     cand: ClipCandidate,
     origin: 'community' | 'moment'
   ) => {
+    if (origin === 'community') markCommunityClipViewed(cand.id);
     const cacheKey = getCandidateCacheKey(cand);
     const cached = preparedCandidateCacheRef.current.get(cacheKey);
     if (cached) {
@@ -3241,6 +3428,7 @@ export default function App() {
       height?: number;
     }
   ) => {
+    if (origin === 'community') markCommunityClipViewed(cand.id);
     if (prefetched?.mediaUrl) {
       setFramingTarget({
         kind: 'candidate',
@@ -3400,7 +3588,7 @@ export default function App() {
     }
 
     try {
-      const resp = await fetch(apiUrl('/api/kick/clips'), {
+      const resp = await apiFetch('/api/kick/clips', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -3483,10 +3671,15 @@ export default function App() {
   };
 
   const handleSelectAllCommunityClips = () => {
-    if (communityClips.length === 0) return;
+    if (displayedCommunityClips.length === 0) return;
     setSelectedCommunityIds((prev) => {
-      if (prev.size === communityClips.length) return new Set();
-      return new Set(communityClips.map((c) => c.id));
+      const allDisplayedSelected = displayedCommunityClips.every((clip) => prev.has(clip.id));
+      const next = new Set(prev);
+      for (const clip of displayedCommunityClips) {
+        if (allDisplayedSelected) next.delete(clip.id);
+        else next.add(clip.id);
+      }
+      return next;
     });
   };
 
@@ -3496,6 +3689,12 @@ export default function App() {
   ) => {
     if (targets.length === 0) return;
     setErrorMsg(null);
+    setViewedCommunityClipIds((prev) => new Set([...prev, ...targets.map((target) => target.id)]));
+    setDismissedCommunityClipIds((prev) => {
+      const next = new Set(prev);
+      for (const target of targets) next.delete(target.id);
+      return next;
+    });
     const chName = communityChannelInfo?.channelName
       ? `Clips de ${communityChannelInfo.channelName}`
       : 'Clips de Kick';
@@ -3538,7 +3737,7 @@ export default function App() {
         end: s.sourceCandidate!.startTime! + (s.sourceCandidate!.duration || s.duration || 32),
       }));
 
-      const resolveResp = await fetch(apiUrl('/api/resolve-link'), {
+      const resolveResp = await apiFetch('/api/resolve-link', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -3583,7 +3782,7 @@ export default function App() {
               })),
           ];
 
-          const scanResp = await fetch(apiUrl('/api/scan-highlights'), {
+          const scanResp = await apiFetch('/api/scan-highlights', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -3711,7 +3910,7 @@ export default function App() {
       setErrorMsg(null);
     }
     try {
-      const resp = await fetch(apiUrl('/api/extract-clip'), {
+      const resp = await apiFetch('/api/extract-clip', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -3930,25 +4129,71 @@ export default function App() {
       | { kind: 'game-only' }
       | { kind: 'dual-cam'; splitMode?: DualCamSplitMode }
       | { kind: 'swap-dual-cam' }
-      | { kind: 'custom-layout'; layout: DetectedLayoutResult }
+      | {
+          kind: 'custom-layout';
+          layout: DetectedLayoutResult;
+          trim?: { start: number; duration: number };
+        }
   ) => {
     const targetSession = sessionsRef.current.find((s) => s.id === sessionId);
     if (!targetSession) return;
     const item = mediaRegistryRef.current.get(targetSession.mediaId);
     if (!item) return;
 
-    const applyAndRender = async (layout: DetectedLayoutResult) => {
-      const newV = buildAutoClipLayers(item, layout, 'vertical');
-      const newH = buildAutoClipLayers(item, layout, 'horizontal');
+    const applyAndRender = async (
+      layout: DetectedLayoutResult,
+      trim?: { start: number; duration: number }
+    ) => {
+      const trimStart = Math.max(0, trim?.start || 0);
+      const trimmedDuration = Math.max(2, Math.min(
+        targetSession.duration,
+        trim?.duration ?? targetSession.duration
+      ));
+      const previousMediaTrim =
+        targetSession.layersVertical.find((layer) => layer.kind === 'video' || layer.kind === 'camera')
+          ?.trimStart || 0;
+      const newV = buildAutoClipLayers(item, layout, 'vertical').map((layer) =>
+        layer.kind === 'video' || layer.kind === 'camera'
+          ? { ...layer, trimStart: previousMediaTrim }
+          : layer
+      );
+      const newH = buildAutoClipLayers(item, layout, 'horizontal').map((layer) =>
+        layer.kind === 'video' || layer.kind === 'camera'
+          ? { ...layer, trimStart: previousMediaTrim }
+          : layer
+      );
       const existingSubsV = targetSession.layersVertical.filter((l) => l.kind === 'subtitle');
       const existingSubsH = targetSession.layersHorizontal.filter((l) => l.kind === 'subtitle');
       const existingWmV = targetSession.layersVertical.filter((l) => l.kind === 'image');
       const existingWmH = targetSession.layersHorizontal.filter((l) => l.kind === 'image');
+      const layersVertical = trimLayersToRange(
+        [...existingSubsV, ...existingWmV, ...newV],
+        trimStart,
+        trimmedDuration
+      );
+      const layersHorizontal = trimLayersToRange(
+        [...existingSubsH, ...existingWmH, ...newH],
+        trimStart,
+        trimmedDuration
+      );
+      const sourceCandidate = targetSession.sourceCandidate
+        ? {
+            ...targetSession.sourceCandidate,
+            startTime:
+              (targetSession.sourceCandidate.startTime || 0) + trimStart,
+            endTime:
+              (targetSession.sourceCandidate.startTime || 0) + trimStart + trimmedDuration,
+            duration: trimmedDuration,
+          }
+        : undefined;
       const updatedSession: GeneratedClipSession = {
         ...targetSession,
         layout,
-        layersVertical: [...existingSubsV, ...existingWmV, ...newV],
-        layersHorizontal: [...existingSubsH, ...existingWmH, ...newH],
+        duration: trimmedDuration,
+        layersVertical,
+        layersHorizontal,
+        subtitleCues: trimSubtitleCues(targetSession.subtitleCues, trimStart, trimmedDuration),
+        sourceCandidate,
         isRendering: true,
         renderError: null,
       };
@@ -3961,7 +4206,7 @@ export default function App() {
     };
 
     if (mode.kind === 'custom-layout') {
-      await applyAndRender(mode.layout);
+      await applyAndRender(mode.layout, mode.trim);
       return;
     }
 
@@ -4094,7 +4339,7 @@ export default function App() {
     }).then(() => refreshVaultStats());
 
     if (mediaIdsToDelete.length > 0) {
-      void fetch(apiUrl('/api/media/delete'), {
+      void apiFetch('/api/media/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ clipIds: mediaIdsToDelete }),
@@ -4168,14 +4413,14 @@ export default function App() {
     setFreshSessionIds(new Set());
     setSessions([]);
     try {
-      window.localStorage.removeItem(SESSIONS_STORAGE_KEY);
+      window.localStorage.removeItem(getSessionsStorageKey(authUser?.uid || null));
     } catch {
       // ignore
     }
     void clearVaultClips().then(() => refreshVaultStats());
 
     if (mediaIdsToDelete.length > 0) {
-      void fetch(apiUrl('/api/media/delete'), {
+      void apiFetch('/api/media/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ clipIds: mediaIdsToDelete }),
@@ -4545,7 +4790,7 @@ export default function App() {
         createdAt: Date.now(),
       };
 
-      await fetch(apiUrl('/api/watermarks/save'), {
+      await apiFetch('/api/watermarks/save', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: newWm.id, imageDataUrl: newWm.imageDataUrl }),
@@ -4591,7 +4836,7 @@ export default function App() {
           kind: 'page',
           isActive: existingPage.isActive !== false,
         };
-        await fetch(apiUrl('/api/watermarks/save'), {
+        await apiFetch('/api/watermarks/save', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ id: updatedPage.id, imageDataUrl: updatedPage.imageDataUrl }),
@@ -4700,7 +4945,7 @@ export default function App() {
         createdAt: Date.now(),
       };
 
-      await fetch(apiUrl('/api/watermarks/save'), {
+      await apiFetch('/api/watermarks/save', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: newPageWm.id, imageDataUrl: newPageWm.imageDataUrl }),
@@ -4753,7 +4998,7 @@ export default function App() {
     if (selectedWatermarkIdRef.current === wmId) {
       setSelectedWatermarkId('');
     }
-    void fetch(apiUrl('/api/watermarks/delete'), {
+    void apiFetch('/api/watermarks/delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: wmId }),
@@ -4771,6 +5016,7 @@ export default function App() {
     setEditingWatermarkId(wm.id);
     setEditWmCreatorNameInput(wm.creatorName);
     setEditWmScaleInput(String(wm.scalePercent).replace('.', ','));
+    setEditWmPosXInput(String(wm.posX ?? DEFAULT_WATERMARK_POS_X).replace('.', ','));
     setEditWmPosYInput(
       Number.isInteger(wm.posY) ? `${wm.posY},0` : String(wm.posY).replace('.', ',')
     );
@@ -4792,6 +5038,7 @@ export default function App() {
     }
 
     const parsedScale = Number(editWmScaleInput.trim().replace(',', '.'));
+    const parsedPosX = Number(editWmPosXInput.trim().replace(',', '.'));
     const parsedPosY = Number(editWmPosYInput.trim().replace(',', '.'));
     if (!Number.isFinite(parsedScale) || parsedScale < 5 || parsedScale > 200) {
       setEditWmError('La escala debe estar entre 5% y 200%.');
@@ -4801,15 +5048,21 @@ export default function App() {
       setEditWmError('La posición Y debe estar entre 0 y 1920.');
       return;
     }
+    if (!Number.isFinite(parsedPosX) || parsedPosX < 0 || parsedPosX > 100) {
+      setEditWmError('La posición X debe estar entre 0% y 100%.');
+      return;
+    }
 
     const cleanCreator = editWmCreatorNameInput.trim().slice(0, 120) || existing.creatorName;
     const scalePercent = Number(parsedScale.toFixed(2));
+    const posX = Number(parsedPosX.toFixed(2));
     const posY = Number(parsedPosY.toFixed(1));
     const isPageWm = existing.kind === 'page' || existing.id === PAGE_WATERMARK_ID;
     const updatedWm: CreatorWatermark = {
       ...existing,
       creatorName: cleanCreator,
       scalePercent,
+      posX,
       posY,
       kind: isPageWm ? 'page' : 'creator',
       isActive: existing.isActive !== false,
@@ -4818,7 +5071,7 @@ export default function App() {
     setEditWmSaving(true);
     setEditWmError(null);
     try {
-      void fetch(apiUrl('/api/watermarks/save'), {
+      void apiFetch('/api/watermarks/save', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: updatedWm.id, imageDataUrl: updatedWm.imageDataUrl }),
@@ -5016,11 +5269,12 @@ export default function App() {
     setFreshSessionIds(new Set());
     deletedSessionIdsRef.current.clear();
     deletedWatermarkIdsRef.current.clear();
+    sessionsStorageUidRef.current = null;
+    sessionsRef.current = [];
     setSessions([]);
     setWatermarks([]);
     setSelectedWatermarkId('');
     try {
-      window.localStorage.removeItem(SESSIONS_STORAGE_KEY);
       window.localStorage.removeItem(SOCIAL_META_STORAGE_KEY);
       window.localStorage.removeItem(WATERMARKS_STORAGE_KEY);
       window.localStorage.removeItem(SELECTED_WATERMARK_STORAGE_KEY);
@@ -5220,7 +5474,7 @@ export default function App() {
     setIsOptimizingCopy(true);
     setPublishError(null);
     try {
-      const resp = await fetch(apiUrl('/api/ai/optimize-copy'), {
+      const resp = await apiFetch('/api/ai/optimize-copy', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -5351,7 +5605,7 @@ export default function App() {
     try {
       // Ensure the rendered MP4 exists on server before uploading (transparently restore from IndexedDB vault if server restarted)
       try {
-        const avRes = await fetch(apiUrl('/api/media-availability'), {
+        const avRes = await apiFetch('/api/media-availability', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ clipIds: [uploadModalSession.renderedClipId] }),
@@ -5392,7 +5646,7 @@ export default function App() {
         const customTagNames = normalizeHashtagsList(customHashtags).map((t) =>
           t.replace(/^#/, '')
         );
-        const resp = await fetch(apiUrl('/api/youtube/upload'), {
+        const resp = await apiFetch('/api/youtube/upload', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -5450,7 +5704,7 @@ export default function App() {
           throw new Error('Conecta tu cuenta de TikTok primero para poder subir el clip.');
         }
         const caption = `${cleanTitle}\n\n${finalDescription}`.trim().slice(0, 2200);
-        const resp = await fetch(apiUrl('/api/tiktok/upload'), {
+        const resp = await apiFetch('/api/tiktok/upload', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -5505,7 +5759,7 @@ export default function App() {
           throw new Error('Selecciona una Página de Facebook válida para publicar Reels.');
         }
         const fbDesc = `${cleanTitle}\n\n${finalDescription}`.trim().slice(0, 2200);
-        const resp = await fetch(apiUrl('/api/facebook/upload'), {
+        const resp = await apiFetch('/api/facebook/upload', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -6561,15 +6815,16 @@ export default function App() {
                           type="button"
                           onClick={() => {
                             setEditWmScaleInput(String(DEFAULT_WATERMARK_SCALE_PERCENT));
+                            setEditWmPosXInput(String(DEFAULT_WATERMARK_POS_X).replace('.', ','));
                             setEditWmPosYInput('1411,0');
                           }}
                           className="text-[11px] text-amber-300 hover:text-amber-200 underline underline-offset-2"
                         >
-                          Restaurar 70% · Y 1411,0
+                          Restaurar 70% · X 50% · Y 1411,0
                         </button>
                       </div>
 
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                         <div>
                           <label className="block text-[10px] font-medium text-slate-300 mb-1">
                             Nombre de tu página
@@ -6607,6 +6862,34 @@ export default function App() {
                             })()}
                             onChange={(e) => setEditWmScaleInput(e.target.value)}
                             aria-label="Ajustar escala marca de página"
+                            className="w-full accent-emerald-400 cursor-pointer"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="block text-[10px] font-medium text-slate-300">
+                            Posición X (0–100%)
+                          </label>
+                          <input
+                            type="text"
+                            inputMode="decimal"
+                            value={editWmPosXInput}
+                            onChange={(e) => setEditWmPosXInput(e.target.value)}
+                            className="w-full min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0B0D11] border border-[#293347] text-xs font-mono-tabular text-white focus:outline-none focus:border-[#E11D48]"
+                          />
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            step={0.5}
+                            value={(() => {
+                              const n = Number(editWmPosXInput.replace(',', '.'));
+                              return Number.isFinite(n)
+                                ? Math.max(0, Math.min(100, n))
+                                : pageWatermark.posX ?? DEFAULT_WATERMARK_POS_X;
+                            })()}
+                            onChange={(e) => setEditWmPosXInput(e.target.value.replace('.', ','))}
+                            aria-label="Ajustar posición X marca de página"
                             className="w-full accent-emerald-400 cursor-pointer"
                           />
                         </div>
@@ -6843,7 +7126,7 @@ export default function App() {
                     }}
                     className="text-[11px] text-amber-300 hover:text-amber-200 underline underline-offset-2"
                   >
-                    Restaurar 70% · Y 1411,0
+                    Restaurar 70% · X 50% · Y 1411,0
                   </button>
                 </div>
 
@@ -6980,7 +7263,7 @@ export default function App() {
                       Todavía no tienes marcas por creador guardadas
                     </p>
                     <p className="text-[11px] text-slate-400 max-w-sm">
-                      Agrega la imagen de cada creador a la izquierda (escala 70%, Y 1411,0) para seleccionarla automáticamente al generar clips con link.
+                      Agrega la imagen de cada creador a la izquierda (escala 70%, X 50%, Y 1411,0) para seleccionarla automáticamente al generar clips con link.
                     </p>
                   </div>
                 ) : (
@@ -6991,6 +7274,10 @@ export default function App() {
                       const formattedPosY = Number.isInteger(wm.posY)
                         ? `${wm.posY},0`
                         : String(wm.posY).replace('.', ',');
+                      const formattedPosX = Number(wm.posX ?? DEFAULT_WATERMARK_POS_X).toLocaleString(
+                        'es-ES',
+                        { maximumFractionDigits: 2 }
+                      );
                       const liveSliderScale = (() => {
                         const n = Number(editWmScaleInput.replace(',', '.'));
                         return Number.isFinite(n) ? Math.max(5, Math.min(200, n)) : wm.scalePercent;
@@ -6998,6 +7285,12 @@ export default function App() {
                       const liveSliderPosY = (() => {
                         const n = Number(editWmPosYInput.replace(',', '.'));
                         return Number.isFinite(n) ? Math.max(0, Math.min(1920, n)) : wm.posY;
+                      })();
+                      const liveSliderPosX = (() => {
+                        const n = Number(editWmPosXInput.replace(',', '.'));
+                        return Number.isFinite(n)
+                          ? Math.max(0, Math.min(100, n))
+                          : wm.posX ?? DEFAULT_WATERMARK_POS_X;
                       })();
 
                       return (
@@ -7032,11 +7325,14 @@ export default function App() {
                                   type="button"
                                   onClick={() => {
                                     setEditWmScaleInput(String(DEFAULT_WATERMARK_SCALE_PERCENT));
+                                    setEditWmPosXInput(
+                                      String(DEFAULT_WATERMARK_POS_X).replace('.', ',')
+                                    );
                                     setEditWmPosYInput('1411,0');
                                   }}
                                   className="text-[10px] text-amber-300 hover:text-amber-200 underline underline-offset-2"
                                 >
-                                  70% · Y 1411,0
+                                  70% · X 50% · Y 1411,0
                                 </button>
                               </div>
 
@@ -7053,7 +7349,7 @@ export default function App() {
                                 />
                               </div>
 
-                              <div className="grid grid-cols-2 gap-2">
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                                 <div className="space-y-1">
                                   <label className="block text-[10px] font-medium text-slate-300">
                                     Escala (%)
@@ -7073,6 +7369,31 @@ export default function App() {
                                     value={liveSliderScale}
                                     onChange={(e) => setEditWmScaleInput(e.target.value)}
                                     aria-label="Ajustar escala"
+                                    className="w-full accent-amber-400 cursor-pointer"
+                                  />
+                                </div>
+
+                                <div className="space-y-1">
+                                  <label className="block text-[10px] font-medium text-slate-300">
+                                    Posición X (0–100%)
+                                  </label>
+                                  <input
+                                    type="text"
+                                    inputMode="decimal"
+                                    value={editWmPosXInput}
+                                    onChange={(e) => setEditWmPosXInput(e.target.value)}
+                                    className="w-full min-h-[32px] px-2.5 py-1 rounded-lg bg-[#0B0D11] border border-[#293347] text-xs font-mono-tabular text-white focus:outline-none focus:border-[#E11D48]"
+                                  />
+                                  <input
+                                    type="range"
+                                    min={0}
+                                    max={100}
+                                    step={0.5}
+                                    value={liveSliderPosX}
+                                    onChange={(e) =>
+                                      setEditWmPosXInput(e.target.value.replace('.', ','))
+                                    }
+                                    aria-label="Ajustar posición X"
                                     className="w-full accent-amber-400 cursor-pointer"
                                   />
                                 </div>
@@ -7138,7 +7459,7 @@ export default function App() {
                                     {wm.creatorName}
                                   </p>
                                   <p className="text-[11px] font-mono-tabular text-slate-400">
-                                    Escala {wm.scalePercent}% · Y {formattedPosY}
+                                    Escala {wm.scalePercent}% · X {formattedPosX}% · Y {formattedPosY}
                                   </p>
                                 </div>
                               </div>
@@ -7740,8 +8061,8 @@ export default function App() {
                       )}
                     </div>
                     <p className="text-[11px] text-slate-400 truncate">
-                      {communityClips.length} clip{communityClips.length === 1 ? '' : 's'} · ordenados por{' '}
-                      {communitySort === 'date' ? 'más recientes' : 'más vistos'}
+                      {activeCommunityClips.length} pendientes · {viewedCommunityClipCount} vistos
+                      {' · '}ordenados por {communitySort === 'date' ? 'más recientes' : 'más vistos'}
                       {communityChannelInfo?.liveTitle ? ` · ${communityChannelInfo.liveTitle}` : ''}
                     </p>
                   </div>
@@ -7750,10 +8071,21 @@ export default function App() {
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
+                    onClick={() => setShowDismissedCommunityClips((show) => !show)}
+                    aria-pressed={showDismissedCommunityClips}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#1A2130] hover:bg-[#232D42] border border-[#2B354B] text-xs font-medium text-slate-200 transition-colors whitespace-nowrap"
+                  >
+                    {showDismissedCommunityClips
+                      ? 'Ocultar descartados'
+                      : `Ver descartados (${dismissedCommunityClipCount})`}
+                  </button>
+                  <button
+                    type="button"
                     onClick={handleSelectAllCommunityClips}
                     className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#1A2130] hover:bg-[#232D42] border border-[#2B354B] text-xs font-medium text-slate-200 transition-colors whitespace-nowrap"
                   >
-                    {selectedCommunityIds.size === communityClips.length
+                    {displayedCommunityClips.length > 0 &&
+                    displayedCommunityClips.every((clip) => selectedCommunityIds.has(clip.id))
                       ? 'Quitar selección'
                       : 'Seleccionar todos'}
                   </button>
@@ -7775,10 +8107,18 @@ export default function App() {
                 </div>
               </div>
 
+              {displayedCommunityClips.length === 0 && (
+                <p className="rounded-lg border border-[#2B354B] bg-[#0E121A] px-3 py-2 text-xs text-slate-400">
+                  No hay clips pendientes. Los clips descartados siguen guardados y puedes verlos o restaurarlos.
+                </p>
+              )}
+
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
-                {communityClips.map((clip) => {
+                {displayedCommunityClips.map((clip) => {
                   const isChecked = selectedCommunityIds.has(clip.id);
                   const alreadyEdited = isCandidateAlreadyGenerated(clip, sessions);
+                  const isViewed = viewedCommunityClipIds.has(clip.id) || alreadyEdited;
+                  const isDismissed = dismissedCommunityClipIds.has(clip.id);
                   const relDate = formatRelativeClipDate(clip.createdAtIso);
 
                   return (
@@ -7831,6 +8171,16 @@ export default function App() {
                           {alreadyEdited && (
                             <span className="px-1.5 py-0.5 rounded bg-amber-500/90 text-[10px] font-bold text-slate-950">
                               Ya editado
+                            </span>
+                          )}
+                          {isViewed && (
+                            <span className="px-1.5 py-0.5 rounded bg-sky-500/90 text-[10px] font-bold text-slate-950">
+                              Visto
+                            </span>
+                          )}
+                          {isDismissed && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-200/90 text-[10px] font-bold text-slate-950">
+                              Descartado
                             </span>
                           )}
                           {customCandidateLayouts[clip.id] && (
@@ -7895,6 +8245,38 @@ export default function App() {
                         </div>
 
                         <div className="mt-auto flex flex-wrap items-center gap-1.5 pt-1">
+                          {!isViewed && (
+                            <button
+                              type="button"
+                              onClick={() => markCommunityClipViewed(clip.id)}
+                              title="Marcar como visto sin abrirlo"
+                              className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-[#181E2B] hover:bg-[#232D42] border border-[#2B354B] text-xs font-semibold text-slate-200 hover:text-white flex items-center justify-center gap-1 transition-colors"
+                            >
+                              <Eye className="w-3.5 h-3.5 text-sky-400" />
+                              <span>Marcar visto</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              isDismissed
+                                ? restoreCommunityClip(clip.id)
+                                : markCommunityClipDismissed(clip.id)
+                            }
+                            title={
+                              isDismissed
+                                ? 'Restaurar este clip a la lista pendiente'
+                                : 'Ocultar de pendientes sin eliminarlo de Kick'
+                            }
+                            className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-[#181E2B] hover:bg-[#232D42] border border-[#2B354B] text-xs font-semibold text-slate-200 hover:text-white flex items-center justify-center gap-1 transition-colors"
+                          >
+                            {isDismissed ? (
+                              <RotateCcw className="w-3.5 h-3.5 text-emerald-400" />
+                            ) : (
+                              <X className="w-3.5 h-3.5 text-slate-400" />
+                            )}
+                            <span>{isDismissed ? 'Restaurar' : 'Descartar'}</span>
+                          </button>
                           <button
                             type="button"
                             onClick={() => void handlePreviewCandidate(clip, 'community')}
@@ -10339,7 +10721,14 @@ export default function App() {
                 }));
                 setFramingTarget(null);
               }}
-              onConfirmApply={(layout) => {
+              onConfirmApply={(layout, trim) => {
+                const candidateStart = cand.startTime || 0;
+                const trimmedCandidate: ClipCandidate = {
+                  ...cand,
+                  startTime: candidateStart + trim.start,
+                  endTime: candidateStart + trim.end,
+                  duration: trim.duration,
+                };
                 const nextOverrides = {
                   ...customCandidateLayouts,
                   [cand.id]: layout,
@@ -10347,9 +10736,9 @@ export default function App() {
                 setCustomCandidateLayouts(nextOverrides);
                 setFramingTarget(null);
                 if (origin === 'community') {
-                  handleEditCommunityClipsBatch([cand], nextOverrides);
+                  handleEditCommunityClipsBatch([trimmedCandidate], nextOverrides);
                 } else {
-                  handleExtractSingleCandidate(cand, nextOverrides);
+                  handleExtractSingleCandidate(trimmedCandidate, nextOverrides);
                 }
               }}
             />
@@ -10360,6 +10749,9 @@ export default function App() {
         if (!sess) return null;
         const item = mediaRegistryRef.current.get(sess.mediaId);
         const rawUrl = item?.objectUrl || sess.rawMediaUrl;
+        const mediaTrimStart =
+          sess.layersVertical.find((layer) => layer.kind === 'video' || layer.kind === 'camera')
+            ?.trimStart || 0;
         const sessWm = sess.watermarkId
           ? creatorWatermarks.find((w) => w.id === sess.watermarkId) || null
           : creatorWatermarks.find((w) => w.id === selectedWatermarkId) || null;
@@ -10375,6 +10767,8 @@ export default function App() {
             mode="session"
             title={sess.title}
             mediaUrl={rawUrl}
+            startTimeOffset={mediaTrimStart}
+            endTimeOffset={mediaTrimStart + sess.duration}
             thumbnailUrl={sess.thumbnailUrl}
             duration={sess.duration}
             sourceWidth={sess.sourceWidth}
@@ -10384,11 +10778,12 @@ export default function App() {
             activeWatermark={sessWm}
             pageWatermark={sessPageWm}
             onClose={() => setFramingTarget(null)}
-            onConfirmApply={(layout) => {
+            onConfirmApply={(layout, trim) => {
               setFramingTarget(null);
               void applyLayoutModeToSession(sess.id, {
                 kind: 'custom-layout',
                 layout,
+                trim,
               });
             }}
           />

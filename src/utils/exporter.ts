@@ -5,7 +5,7 @@ import {
   ExportResolution,
 } from '../types/editor';
 import { LoadedMediaMap, renderFrameAtTime } from './canvasRenderer';
-import { apiUrl, formatApiErrorMessage, safeParseJson } from './api';
+import { apiFetch, apiUrl, formatApiErrorMessage, safeParseJson } from './api';
 
 export function getExportDimensions(
   orientation: AspectOrientation,
@@ -44,7 +44,7 @@ async function ensureServerWatermarkAsset(
     syncedWatermarkSignatures.delete(sig);
   }
   if (!syncedWatermarkSignatures.has(sig)) {
-    const resp = await fetch(apiUrl('/api/watermarks/save'), {
+    const resp = await apiFetch('/api/watermarks/save', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: cleanId, imageDataUrl }),
@@ -64,7 +64,7 @@ async function verifyServerWatermarksExist(
 ): Promise<void> {
   if (watermarkAssets.length === 0) return;
   try {
-    const checkResp = await fetch(apiUrl('/api/watermarks/check'), {
+    const checkResp = await apiFetch('/api/watermarks/check', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids: watermarkAssets.map((w) => w.id) }),
@@ -166,7 +166,7 @@ export async function restoreClipToServer(
     const uploadId = `rst-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     for (let offset = 0; offset < blob.size; offset += CHUNK_SIZE) {
       const slice = blob.slice(offset, offset + CHUNK_SIZE);
-      const chunkRes = await fetch(apiUrl('/api/convert-media-chunk'), {
+      const chunkRes = await apiFetch('/api/convert-media-chunk', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/octet-stream',
@@ -178,7 +178,7 @@ export async function restoreClipToServer(
       });
       if (!chunkRes.ok) return false;
     }
-    const res = await fetch(apiUrl(`/api/media/restore?clipId=${encodeURIComponent(cleanId)}`), {
+    const res = await apiFetch(`/api/media/restore?clipId=${encodeURIComponent(cleanId)}`, {
       method: 'POST',
       headers: { 'X-Upload-Id': uploadId },
       signal,
@@ -186,7 +186,7 @@ export async function restoreClipToServer(
     return res.ok;
   }
 
-  const res = await fetch(apiUrl(`/api/media/restore?clipId=${encodeURIComponent(cleanId)}`), {
+  const res = await apiFetch(`/api/media/restore?clipId=${encodeURIComponent(cleanId)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/octet-stream' },
     body: blob,
@@ -256,7 +256,7 @@ export async function renderClipToMp4(params: {
   // Helper that registers a fresh server-side specId (avoids HTTP 431 header size limits when subtitles are present)
   const buildSpecHeader = async (): Promise<Record<string, string>> => {
     try {
-      const specRes = await fetch(apiUrl('/api/render-spec'), {
+      const specRes = await apiFetch('/api/render-spec', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ spec: specPayload }),
@@ -280,7 +280,7 @@ export async function renderClipToMp4(params: {
   if (serverClipId) {
     for (let attempt = 0; attempt < 2; attempt++) {
       const specHeaders = await buildSpecHeader();
-      const cacheResp = await fetch(apiUrl('/api/render-clip'), {
+      const cacheResp = await apiFetch('/api/render-clip', {
         method: 'POST',
         headers: {
           ...specHeaders,
@@ -317,7 +317,7 @@ export async function renderClipToMp4(params: {
       const safeEncodedName = encodeURIComponent(`${title.slice(0, 32) || 'clip'}.mp4`);
       for (let offset = 0; offset < sourceBlob.size; offset += CHUNK_SIZE) {
         const slice = sourceBlob.slice(offset, offset + CHUNK_SIZE);
-        const chunkRes = await fetch(apiUrl('/api/convert-media-chunk'), {
+        const chunkRes = await apiFetch('/api/convert-media-chunk', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/octet-stream',
@@ -331,7 +331,7 @@ export async function renderClipToMp4(params: {
           throw new Error('Error al enviar fragmentos del clip para renderizado.');
         }
       }
-      resp = await fetch(apiUrl('/api/render-clip'), {
+      resp = await apiFetch('/api/render-clip', {
         method: 'POST',
         headers: {
           ...specHeaders,
@@ -341,7 +341,7 @@ export async function renderClipToMp4(params: {
         signal,
       });
     } else {
-      resp = await fetch(apiUrl('/api/render-clip'), {
+      resp = await apiFetch('/api/render-clip', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/octet-stream',
